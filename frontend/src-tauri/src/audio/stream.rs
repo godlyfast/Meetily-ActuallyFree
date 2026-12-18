@@ -1266,7 +1266,15 @@ impl AudioStreamManager {
                 return Err(error);
             }
         }
+        // Once Stop is claimed, open and publish nothing: Stop drains what is left.
+        anyhow::ensure!(!is_stopping(), "Recording ended during device switch");
         match AudioStream::create(device.clone(), self.state.clone(), role.clone(), None).await {
+            Ok(stream) if is_stopping() => {
+                if let Err(error) = stream.stop() {
+                    log::warn!("Could not close a Linux source opened during Stop: {}", error);
+                }
+                anyhow::bail!("Recording ended during device switch")
+            }
             Ok(stream) => {
                 put(self, stream);
                 if mic { self.state.set_microphone_device(device); }
@@ -1276,7 +1284,7 @@ impl AudioStreamManager {
             }
             Err(error) => {
                 // Roll back only this source; the other source never stops.
-                if let Some(previous) = previous {
+                if let Some(previous) = previous.filter(|_| !is_stopping()) {
                     match AudioStream::create(previous, self.state.clone(), role.clone(), None).await {
                         Ok(stream) => put(self, stream),
                         Err(restore) => {
