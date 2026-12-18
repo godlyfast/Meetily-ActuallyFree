@@ -81,6 +81,11 @@ case "$cmd" in
     rm -rf "${prefix:?}/lib/$product/templates" "${prefix:?}/lib/$product/resources"
     cp -r "$release/templates" "$release/resources" "$prefix/lib/$product/"
     echo "Installed to $prefix (data directory: $prefix/bin/data)"
+    if [[ "${MEETILY_ONNX_STATIC:-}" != 1 && ! -e "$prefix/bin/libonnxruntime.so.1" ]] \
+      && ! ldconfig -p | grep 'libonnxruntime\.so\.1 ' >/dev/null; then
+      echo "Warning: no libonnxruntime.so.1 next to the app or on the system. This build cannot" >&2
+      echo "record without one: install it, or set ORT_DYLIB_PATH in the launcher." >&2
+    fi
     ;;
   *)
     sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2

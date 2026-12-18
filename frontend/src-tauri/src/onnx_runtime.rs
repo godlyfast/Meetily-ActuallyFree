@@ -4,9 +4,10 @@
 //! Do not search PATH or accept an environment-selected DLL for the desktop app.
 //!
 //! Linux with the `onnx-cuda` feature: the runtime is loaded at run time, from `ORT_DYLIB_PATH`
-//! if set, otherwise the system library (`libonnxruntime.so.1`, e.g. Arch's `onnxruntime-cuda`),
-//! so that the speaker model can use its CUDA provider. Sessions fall back to the CPU provider
-//! when CUDA is unavailable. Other builds link ONNX Runtime statically and need no set-up.
+//! if set, otherwise `libonnxruntime.so.1` next to the executable or from the system (e.g. Arch's
+//! `onnxruntime-cuda`), so that the speaker model can use its CUDA provider. Sessions fall back to
+//! the CPU provider when CUDA is unavailable. Without a runtime, recording cannot start. Other
+//! builds link ONNX Runtime statically and need no set-up.
 
 pub const START_ERROR_CODE: &str = "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
 
@@ -63,10 +64,9 @@ mod linux {
     static LIBRARY: std::sync::OnceLock<libloading::Library> = std::sync::OnceLock::new();
 
     pub(super) fn initialize() -> Result<(), String> {
-        let path = std::env::var("ORT_DYLIB_PATH")
-            .ok()
-            .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| SYSTEM_LIBRARY.to_owned());
+        let path = resolve(
+            &std::env::var("ORT_DYLIB_PATH").ok().filter(|path| !path.is_empty()).unwrap_or_else(|| SYSTEM_LIBRARY.to_owned()),
+        );
         let (library, version) = check_library(&path)?;
         let _ = LIBRARY.set(library);
         // ort panics instead of returning an error when its loader fails; the check above makes
@@ -81,6 +81,19 @@ mod linux {
         }
         log::info!("Loaded ONNX Runtime {version} from {path}");
         Ok(())
+    }
+
+    /// The file ort will open for `path`: like ort, prefer a relative path next to the executable,
+    /// otherwise leave it to the dynamic loader. Checking and loading then use the same file.
+    fn resolve(path: &str) -> String {
+        if std::path::Path::new(path).is_absolute() {
+            return path.to_owned();
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(path)))
+            .filter(|candidate| candidate.exists())
+            .map_or_else(|| path.to_owned(), |candidate| candidate.to_string_lossy().into_owned())
     }
 
     /// Load the library and read its version without going through ort's loader.
@@ -100,9 +113,10 @@ mod linux {
             }
             std::ffi::CStr::from_ptr(((*base).GetVersionString)()).to_string_lossy().into_owned()
         };
-        let minor = version.split('.').nth(1).and_then(|minor| minor.parse::<u32>().ok()).unwrap_or(0);
-        if minor < ort::MINOR_VERSION {
-            return Err(format!("ONNX Runtime {version} ({path}) is too old; 1.{} or newer is needed", ort::MINOR_VERSION));
+        let mut numbers = version.split('.').map(|number| number.parse::<u32>().unwrap_or(0));
+        let (major, minor) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+        if major != 1 || minor < ort::MINOR_VERSION {
+            return Err(format!("ONNX Runtime {version} ({path}) is not supported; 1.{} or a newer 1.x is needed", ort::MINOR_VERSION));
         }
         Ok((library, version))
     }

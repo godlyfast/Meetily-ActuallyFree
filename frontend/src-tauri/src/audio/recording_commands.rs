@@ -163,6 +163,10 @@ fn map_recording_start_error<R: Runtime>(app: &AppHandle<R>, error: anyhow::Erro
     crate::tray::update_tray_menu(app);
     if error.downcast_ref::<crate::onnx_runtime::InitializationError>().is_some() {
         log::error!("Transcription runtime startup failed: {error:#}");
+        if cfg!(all(target_os = "linux", feature = "onnx-cuda")) {
+            // This build loads ONNX Runtime from the system; the cause says what is missing.
+            return format!("{}: Speech recognition could not initialize: {}", crate::onnx_runtime::START_ERROR_CODE, error.root_cause());
+        }
         format!("{}: Speech recognition could not initialize. Restart Meetily; if it continues, repair or reinstall the app.", crate::onnx_runtime::START_ERROR_CODE)
     } else {
         format!("Failed to start recording: {error}")

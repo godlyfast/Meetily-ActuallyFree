@@ -88,7 +88,8 @@ fn directml_session(path: &std::path::Path, device: i32) -> Result<Session> {
 /// step 65-80 ms instead of 250 ms with a sixteenth of the CPU time, and post-call speaker
 /// detection of a 24-minute meeting in 2.3 s instead of 64 s, with the same segments. About
 /// 0.8 GB of GPU memory. Live steps are slower than back-to-back ones (9 ms) because the GPU
-/// clocks down between them.
+/// clocks down between them. Only session creation falls back to the CPU: a CUDA error during a
+/// meeting stops live labelling for that meeting, and post-call speaker detection reports it.
 #[cfg(all(target_os = "linux", feature = "onnx-cuda"))]
 fn cuda_session(path: &std::path::Path) -> Result<Session> {
     use ort::execution_providers::CUDAExecutionProvider;
