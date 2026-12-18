@@ -495,6 +495,10 @@ pub fn run() {
             }
             #[cfg(windows)]
             onnx_runtime::initialize(_app.handle());
+            #[cfg(all(target_os = "linux", feature = "onnx-cuda"))]
+            if let Err(error) = onnx_runtime::ensure_available() {
+                log::error!("ONNX Runtime unavailable: {error}");
+            }
             log::info!("Application setup complete");
 
             // Initialize system tray

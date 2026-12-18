@@ -1,5 +1,12 @@
-//! One packaged Windows runtime for CPU speech models and DirectML diarization.
+//! One ONNX Runtime per process for the speech, VAD and speaker models.
+//!
+//! Windows: one packaged runtime for CPU speech models and DirectML diarization.
 //! Do not search PATH or accept an environment-selected DLL for the desktop app.
+//!
+//! Linux with the `onnx-cuda` feature: the runtime is loaded at run time, from `ORT_DYLIB_PATH`
+//! if set, otherwise the system library (`libonnxruntime.so.1`, e.g. Arch's `onnxruntime-cuda`),
+//! so that the speaker model can use its CUDA provider. Sessions fall back to the CPU provider
+//! when CUDA is unavailable. Other builds link ONNX Runtime statically and need no set-up.
 
 pub const START_ERROR_CODE: &str = "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
 
@@ -39,7 +46,83 @@ pub fn ensure_available() -> anyhow::Result<()> {
         });
         initialized.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
     }
+    #[cfg(all(target_os = "linux", feature = "onnx-cuda"))]
+    {
+        static INITIALIZED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        INITIALIZED.get_or_init(linux::initialize).as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
     Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "onnx-cuda"))]
+mod linux {
+    /// Soname of a system-wide ONNX Runtime, as installed by distribution packages.
+    const SYSTEM_LIBRARY: &str = "libonnxruntime.so.1";
+
+    /// Keeps the checked library loaded for the life of the process; ort opens it again by path.
+    static LIBRARY: std::sync::OnceLock<libloading::Library> = std::sync::OnceLock::new();
+
+    pub(super) fn initialize() -> Result<(), String> {
+        let path = std::env::var("ORT_DYLIB_PATH")
+            .ok()
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| SYSTEM_LIBRARY.to_owned());
+        let (library, version) = check_library(&path)?;
+        let _ = LIBRARY.set(library);
+        // ort panics instead of returning an error when its loader fails; the check above makes
+        // that unlikely, and catching it keeps a broken runtime a recoverable start error.
+        let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ort::init_from(path.clone()).with_telemetry(false).commit()
+        }))
+        .map_err(|_| format!("ONNX Runtime {version} ({path}) failed to initialize"))?
+        .map_err(|error| error.to_string())?;
+        if !committed {
+            return Err("An ONNX environment was initialized before the runtime was loaded. Restart Meetily.".into());
+        }
+        log::info!("Loaded ONNX Runtime {version} from {path}");
+        Ok(())
+    }
+
+    /// Load the library and read its version without going through ort's loader.
+    pub(super) fn check_library(path: &str) -> Result<(libloading::Library, String), String> {
+        // SAFETY: this is the library ort is about to load; loading runs its initializers. The
+        // symbol and the version string are used only while `library` is alive.
+        let library = unsafe { libloading::Library::new(path) }.map_err(|error| {
+            format!("Cannot load ONNX Runtime ({path}): {error}. Install onnxruntime-cuda or set ORT_DYLIB_PATH.")
+        })?;
+        let version = unsafe {
+            let get_api_base = library
+                .get::<unsafe extern "system" fn() -> *const ort::sys::OrtApiBase>(b"OrtGetApiBase\0")
+                .map_err(|error| format!("{path} is not an ONNX Runtime library: {error}"))?;
+            let base = get_api_base();
+            if base.is_null() {
+                return Err(format!("{path} returned no ONNX Runtime API"));
+            }
+            std::ffi::CStr::from_ptr(((*base).GetVersionString)()).to_string_lossy().into_owned()
+        };
+        let minor = version.split('.').nth(1).and_then(|minor| minor.parse::<u32>().ok()).unwrap_or(0);
+        if minor < ort::MINOR_VERSION {
+            return Err(format!("ONNX Runtime {version} ({path}) is too old; 1.{} or newer is needed", ort::MINOR_VERSION));
+        }
+        Ok((library, version))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn missing_library_is_a_recoverable_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("libonnxruntime.so");
+            let error = super::check_library(path.to_str().unwrap()).err().unwrap();
+            assert!(error.contains("Cannot load ONNX Runtime"), "{error}");
+        }
+
+        #[test]
+        fn a_library_without_the_runtime_api_is_rejected() {
+            let error = super::check_library("libc.so.6").err().unwrap();
+            assert!(error.contains("is not an ONNX Runtime library"), "{error}");
+        }
+    }
 }
 
 #[cfg(windows)]

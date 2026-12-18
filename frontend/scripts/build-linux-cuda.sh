@@ -12,6 +12,11 @@
 #
 # Environment: CUDA_PATH (default /opt/cuda), CMAKE_CUDA_ARCHITECTURES (default 89, RTX 40 series),
 # CARGO_BUILD_JOBS and CMAKE_BUILD_PARALLEL_LEVEL (default 8).
+#
+# ONNX Runtime (speech, VAD and speaker models) is loaded at run time so the speaker model can use
+# CUDA: the app and the tests need libonnxruntime.so.1 1.22 or newer with the CUDA provider, from
+# a package such as Arch's onnxruntime-cuda or from ORT_DYLIB_PATH. Without CUDA the models run
+# on that runtime's CPU provider. MEETILY_ONNX_STATIC=1 links upstream's CPU-only runtime instead.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -39,6 +44,8 @@ export __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT=1
 OSTYPE="${OSTYPE:-linux-gnu}" source "$ROOT/frontend/scripts/linux-cuda-env.sh"
 
 triple="$(rustc -vV | sed -n 's/^host: //p')"
+features="cuda"
+[[ "${MEETILY_ONNX_STATIC:-}" == 1 ]] || features="$features,onnx-cuda"
 release="$ROOT/target/release"
 cmd="${1:-}"
 shift || true
@@ -57,12 +64,12 @@ case "$cmd" in
   app)
     cd "$ROOT/frontend"
     [[ -x "src-tauri/binaries/llama-helper-$triple" ]] || { echo "Run '$0 helper' first." >&2; exit 1; }
-    nice -n 10 corepack pnpm exec tauri build --no-bundle --features custom-protocol,cuda \
+    nice -n 10 corepack pnpm exec tauri build --no-bundle --features "custom-protocol,$features" \
       -- --locked --no-default-features
     ;;
   test)
     cd "$ROOT"
-    nice -n 10 cargo test --locked -p meetily --release --no-default-features --features cuda --lib "$@"
+    nice -n 10 cargo test --locked -p meetily --release --no-default-features --features "$features" --lib "$@"
     ;;
   install)
     prefix="${1:?usage: $0 install <prefix>}"
@@ -76,7 +83,7 @@ case "$cmd" in
     echo "Installed to $prefix (data directory: $prefix/bin/data)"
     ;;
   *)
-    sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

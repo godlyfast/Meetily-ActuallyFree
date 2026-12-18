@@ -52,6 +52,10 @@ cuda = ["whisper-rs/cuda"]         # Windows/Linux: NVIDIA CUDA GPU
 vulkan = ["whisper-rs/vulkan"]     # Windows/Linux: AMD/Intel Vulkan GPU
 hipblas = ["whisper-rs/hipblas"]   # Linux: AMD ROCm HIP
 
+# Linux: load ONNX Runtime (1.22 or newer) at run time instead of linking it statically, so the
+# speaker model can use the runtime's CUDA provider. See src/onnx_runtime.rs.
+onnx-cuda = ["ort/load-dynamic"]
+
 # CPU optimizations (fallback for systems without GPU)
 openblas = ["whisper-rs/openblas"] # Optimized BLAS (Auto-enabled on Windows/Linux)
 openmp = ["whisper-rs/openmp"]     # OpenMP parallel processing
@@ -226,6 +230,7 @@ futures-channel = "0.3.31"
 whisper-rs = { version = "0.13.2", features = ["raw-api"] }
 futures-channel = "0.3.31"
 libpulse-binding = "2.30"
+libloading = "0.8.9"  # checks a dynamically loaded ONNX Runtime (feature onnx-cuda)
 
 [dev-dependencies]
 tempfile = "3.3.0"

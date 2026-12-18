@@ -37,8 +37,29 @@ impl ModelConfig {
                 }
             }
         }
+        #[cfg(all(target_os = "linux", feature = "onnx-cuda"))]
+        {
+            #[cfg(test)]
+            let force_cpu = std::env::var("MEETILY_NEMOTRON_TEST_CPU").as_deref() == Ok("1");
+            #[cfg(not(test))]
+            let force_cpu = false;
+            if !force_cpu {
+                match cuda_session(path) {
+                    Ok(session) => {
+                        log::info!("Nemotron: CUDA session initialized on device 0");
+                        return Ok(session);
+                    }
+                    Err(error) => log::warn!("Nemotron: CUDA unavailable, using CPU: {error}"),
+                }
+            }
+        }
         log::info!("Nemotron: CPU execution provider");
         let builder = Session::builder()?.with_intra_threads(4)?;
+        // With the ONNX Runtime 1.32 that onnx-cuda builds load, spinning workers doubled the CPU
+        // time (173 against 51 CPU-seconds per minute of live audio) and were not faster. The
+        // statically linked 1.22 showed no gain from turning it off, so it keeps the default.
+        #[cfg(all(target_os = "linux", feature = "onnx-cuda"))]
+        let builder = builder.with_intra_op_spinning(false)?;
         #[cfg(test)]
         let builder = if let Ok(profile) = std::env::var("MEETILY_NEMOTRON_PROFILE") {
             builder.with_profiling(profile)?
@@ -55,6 +76,25 @@ fn directml_session(path: &std::path::Path, device: i32) -> Result<Session> {
         .with_memory_pattern(false)?
         .with_execution_providers([DirectMLExecutionProvider::default()
             .with_device_id(device).build().error_on_failure()])?;
+    #[cfg(test)]
+    let builder = if let Ok(profile) = std::env::var("MEETILY_NEMOTRON_PROFILE") {
+        builder.with_profiling(profile)?
+    } else { builder };
+    Ok(builder.commit_from_file(path)?)
+}
+
+/// One CPU thread feeds the GPU; ONNX Runtime keeps only shape bookkeeping on the CPU.
+/// Against the 4-thread CPU session (`perf_checks::nemotron_live`, `nemotron_offline`): a live
+/// step 65-80 ms instead of 250 ms with a sixteenth of the CPU time, and post-call speaker
+/// detection of a 24-minute meeting in 2.3 s instead of 64 s, with the same segments. About
+/// 0.8 GB of GPU memory. Live steps are slower than back-to-back ones (9 ms) because the GPU
+/// clocks down between them.
+#[cfg(all(target_os = "linux", feature = "onnx-cuda"))]
+fn cuda_session(path: &std::path::Path) -> Result<Session> {
+    use ort::execution_providers::CUDAExecutionProvider;
+    let builder = Session::builder()?
+        .with_intra_threads(1)?
+        .with_execution_providers([CUDAExecutionProvider::default().with_device_id(0).build().error_on_failure()])?;
     #[cfg(test)]
     let builder = if let Ok(profile) = std::env::var("MEETILY_NEMOTRON_PROFILE") {
         builder.with_profiling(profile)?
