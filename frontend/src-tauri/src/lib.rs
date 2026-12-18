@@ -62,6 +62,8 @@ pub mod meeting_detection;
 pub mod minibar;
 pub mod parakeet_engine;
 pub mod paths;
+#[cfg(all(test, target_os = "linux"))]
+mod perf_checks;
 pub mod state;
 pub mod summary;
 pub mod tray;
