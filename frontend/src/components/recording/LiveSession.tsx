@@ -193,7 +193,7 @@ export function LiveSession({
                   <span
                     className={cn(
                       'h-2 w-2 rounded-full',
-                      isStopping ? 'bg-af-text-4' : isPaused ? 'bg-af-warning' : 'animate-af-breathe bg-af-record',
+                      isStopping ? 'bg-af-text-4' : isPaused ? 'bg-af-warning' : 'bg-af-record',
                     )}
                   />
                   <span className={isStopping ? 'text-af-text-3' : isPaused ? 'text-af-warning' : 'text-af-record'}>

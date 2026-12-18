@@ -232,10 +232,12 @@ export function LiveAudioVisualizer({
     >
       {levels.map((level, index) => {
         const shown = visualLevel(level, displayGain);
+        // No CSS transition: levels arrive 25 times a second, so a transition
+        // would always be running and the web view would redraw every frame.
         return (
         <div
           key={index}
-          className={`${fill ? 'flex-1 min-w-[2px]' : 'w-[3px]'} rounded-sm transition-[height,opacity,background-color] duration-100 ease-out`}
+          className={`${fill ? 'flex-1 min-w-[2px]' : 'w-[3px]'} rounded-sm`}
           style={{
             backgroundColor: barColor,
             height: `${Math.max(4, shown * 100)}%`,
