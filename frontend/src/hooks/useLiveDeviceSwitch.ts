@@ -178,25 +178,27 @@ export function useLiveDeviceSwitch(
     };
     // Mic success is a boolean, with no later effective-device event. Commit
     // B before opening C: a missing C or successful rollback leaves B active.
-    // Keep just the newest waiting choice and let output proceed independently.
-    let switchingMic = false;
-    let queuedMic: string | undefined;
+    // Keep just the newest waiting choice. Windows output proceeds independently
+    // (it reports through output-switch events); Linux output answers with a
+    // boolean like the mic, so it queues the same way.
+    const switching: Record<Lane, boolean> = { Microphone: false, SystemAudio: false };
+    const queued: Partial<Record<Lane, string>> = {};
     const select = async (lane: Lane, value: string) => {
-      if (lane !== 'Microphone') return switchOne(lane, value);
-      if (switchingMic) {
-        queuedMic = value;
+      if (lane !== 'Microphone' && !linux.current) return switchOne(lane, value);
+      if (switching[lane]) {
+        queued[lane] = value;
         return;
       }
-      switchingMic = true;
+      switching[lane] = true;
       try {
         let target: string | undefined = value;
         while (!retired && target !== undefined) {
-          queuedMic = undefined;
+          queued[lane] = undefined;
           await switchOne(lane, target);
-          target = queuedMic;
+          target = queued[lane];
         }
       } finally {
-        switchingMic = false;
+        switching[lane] = false;
       }
     };
     owner.current = { select, retire };

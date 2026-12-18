@@ -279,6 +279,30 @@ test('the mic lane keeps only the newest queued choice and does not block output
   expect(prefs.preferred_system_device).toBe('Desk (output)');
 });
 
+test('Linux switches live to the system default and queues output choices without blocking the mic', async () => {
+  platform = 'linux';
+  prefs.preferred_mic_device = 'USB (input)';
+  await mount();
+  await pick('System default', 'Microphone');
+  expect(requests[0].args).toEqual({ deviceName: 'default', deviceType: 'Microphone', sessionId: 41, requestId: 1 });
+  await reply(0, true);
+  expect(prefs.preferred_mic_device).toBeNull();
+  // The lane still shows Old, so the queued Desk is replaced by New.
+  await pick('New');
+  await pick('Desk');
+  await pick('New');
+  await pick('Headset', 'Microphone');
+  expect(requests.map(request => request.args.deviceName)).toEqual(['default', 'New', 'Headset']);
+  await reply(1, true);
+  expect(prefs.preferred_system_device).toBe('New (output)');
+  expect(requests[3].args).toEqual({ deviceName: 'New', deviceType: 'SystemAudio', sessionId: 41, requestId: 4 });
+  await reply(3, true);
+  await reply(2, true);
+  expect(requests).toHaveLength(4);
+  expect(config.selectedDevices).toEqual({ micDevice: 'Headset (input)', systemDevice: 'New (output)' });
+  expect(error).not.toHaveBeenCalled();
+});
+
 test('Stop retires both the in-flight and queued microphone choices', async () => {
   await mount();
   await pick('USB', 'Microphone');
