@@ -109,7 +109,8 @@ fn report_gpu_memory(label: &str) {
     }
 }
 
-/// Speaker segments as `[start_s, end_s, speaker]` per track, written to `MEETILY_PERF_DUMP`.
+/// Segments as `[start_s, end_s, speaker]` per track (for speech segments the third value is the
+/// sample count), written to `MEETILY_PERF_DUMP`.
 fn dump_segments(tracks: &[(&str, Vec<[f64; 3]>)]) {
     let Ok(path) = std::env::var("MEETILY_PERF_DUMP") else { return };
     let value: serde_json::Map<String, serde_json::Value> =
@@ -226,6 +227,7 @@ async fn whisper_segments() {
 fn vad_tracks() {
     let input = Input::load();
     let mut run = Run::start();
+    let mut tracks = Vec::new();
     for (track, samples, positive, negative) in [("mic", &input.mic, 0.20, 0.10), ("system", &input.system, 0.50, 0.35)] {
         let call = Instant::now();
         let segments =
@@ -235,8 +237,17 @@ fn vad_tracks() {
         let audio_s = samples.len() as f64 / SAMPLE_RATE;
         println!("PERF vad track={track} audio_s={audio_s:.1} s={:.2} segments={}", elapsed.as_secs_f64(), segments.len());
         run.record(audio_s, elapsed, "");
+        tracks.push((track, speech_rows(&segments)));
     }
     run.report("vad");
+    dump_segments(&tracks);
+}
+
+fn speech_rows(segments: &[crate::audio::vad::SpeechSegment]) -> Vec<[f64; 3]> {
+    segments
+        .iter()
+        .map(|s| [s.start_timestamp_ms / 1000.0, s.end_timestamp_ms / 1000.0, s.samples.len() as f64])
+        .collect()
 }
 
 /// Live speech detection as the recording pipeline runs it: one VAD per track (thresholds
@@ -264,7 +275,7 @@ fn vad_live() {
     let (mut mic_vad, mut system_vad) = (make(), make());
 
     let mut run = Run::start();
-    let mut segments = 0;
+    let (mut mic_segments, mut system_segments) = (Vec::new(), Vec::new());
     let began = Instant::now();
     for (index, (mic, system)) in
         input.mic[start..end].chunks(WINDOW).zip(input.system[start..end].chunks(WINDOW)).enumerate()
@@ -272,14 +283,16 @@ fn vad_live() {
         let due = Duration::from_secs_f64((index * WINDOW) as f64 / SAMPLE_RATE);
         std::thread::sleep(due.saturating_sub(began.elapsed()));
         let call = Instant::now();
-        segments += mic_vad.process_audio(mic).expect("mic VAD").len();
-        segments += system_vad.process_audio(system).expect("system VAD").len();
+        mic_segments.extend(mic_vad.process_audio(mic).expect("mic VAD"));
+        system_segments.extend(system_vad.process_audio(system).expect("system VAD"));
         run.record(0.0, call.elapsed(), "");
     }
     run.audio_s = (end - start) as f64 / SAMPLE_RATE;
     run.report("vad-live");
-    segments += mic_vad.flush().expect("mic VAD").len() + system_vad.flush().expect("system VAD").len();
-    println!("PERF vad-live segments={segments}");
+    mic_segments.extend(mic_vad.flush().expect("mic VAD"));
+    system_segments.extend(system_vad.flush().expect("system VAD"));
+    println!("PERF vad-live segments={}", mic_segments.len() + system_segments.len());
+    dump_segments(&[("mic", speech_rows(&mic_segments)), ("system", speech_rows(&system_segments))]);
 }
 
 /// Live speaker detection, fed the way the live worker feeds it: 50 ms windows in real time.
