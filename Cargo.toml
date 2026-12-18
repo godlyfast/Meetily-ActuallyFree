@@ -3,7 +3,8 @@ resolver = "2"
 members = [
     "frontend/src-tauri",
     "llama-helper",
-    "vendor/tauri-runtime-wry"
+    "vendor/tauri-runtime-wry",
+    "vendor/silero"
 ]
 # Keep normal workspace builds unchanged; allow package-only runtime feature tests.
 default-members = [
@@ -25,3 +26,6 @@ tokio = { version = "1.32.0", features = ["full"] }
 
 [patch.crates-io]
 tauri-runtime-wry = { path = "vendor/tauri-runtime-wry" }
+
+[patch."https://github.com/emotechlab/silero-rs"]
+silero = { path = "vendor/silero" }

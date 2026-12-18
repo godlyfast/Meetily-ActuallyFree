@@ -5882,12 +5882,12 @@ dependencies = [
 [[package]]
 name = "silero"
 version = "0.1.0"
-source = "git+https://github.com/emotechlab/silero-rs?rev=26a6460#26a646003cd8532ae2dde424ccdab1b6cdf5d7b0"
 dependencies = [
  "anyhow",
  "ndarray",
  "ort",
  "rubato 0.16.2",
+ "serde",
  "thiserror 2.0.18",
  "tracing",
 ]
