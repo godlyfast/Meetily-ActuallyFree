@@ -101,7 +101,7 @@ mod linux {
         // SAFETY: this is the library ort is about to load; loading runs its initializers. The
         // symbol and the version string are used only while `library` is alive.
         let library = unsafe { libloading::Library::new(path) }.map_err(|error| {
-            format!("Cannot load ONNX Runtime ({path}): {error}. Install onnxruntime-cuda or set ORT_DYLIB_PATH.")
+            format!("Cannot load ONNX Runtime ({path}): {error}. Install onnxruntime-cuda or set ORT_DYLIB_PATH, then restart Meetily.")
         })?;
         let version = unsafe {
             let get_api_base = library
@@ -111,18 +111,34 @@ mod linux {
             if base.is_null() {
                 return Err(format!("{path} returned no ONNX Runtime API"));
             }
-            std::ffi::CStr::from_ptr(((*base).GetVersionString)()).to_string_lossy().into_owned()
+            let version = ((*base).GetVersionString)();
+            if version.is_null() {
+                return Err(format!("{path} reports no ONNX Runtime version"));
+            }
+            std::ffi::CStr::from_ptr(version).to_string_lossy().into_owned()
         };
-        let mut numbers = version.split('.').map(|number| number.parse::<u32>().unwrap_or(0));
-        let (major, minor) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
-        if major != 1 || minor < ort::MINOR_VERSION {
+        if !supported(&version) {
             return Err(format!("ONNX Runtime {version} ({path}) is not supported; 1.{} or a newer 1.x is needed", ort::MINOR_VERSION));
         }
         Ok((library, version))
     }
 
+    /// ort 2.0.0-rc.10 needs ONNX Runtime 1.x from `ort::MINOR_VERSION` (22) on.
+    fn supported(version: &str) -> bool {
+        let mut numbers = version.split('.').map(|number| number.parse::<u32>().unwrap_or(0));
+        let (major, minor) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+        major == 1 && minor >= ort::MINOR_VERSION
+    }
+
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn only_supported_runtime_versions_are_accepted() {
+            assert!(super::supported("1.22.0") && super::supported("1.32.0"));
+            assert!(!super::supported("1.21.1") && !super::supported("2.0.0") && !super::supported("garbage"));
+        }
+
+
         #[test]
         fn missing_library_is_a_recoverable_error() {
             let dir = tempfile::tempdir().unwrap();

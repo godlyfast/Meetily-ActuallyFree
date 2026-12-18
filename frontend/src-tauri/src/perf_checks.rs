@@ -12,12 +12,12 @@
 //! GPU memory held by the test process is reported when `nvidia-smi` is available.
 //!
 //! ```text
-//! cargo test --release --lib perf_checks::parakeet -- --ignored --nocapture
-//! cargo test --release --lib perf_checks::whisper  -- --ignored --nocapture
-//! cargo test --release --lib perf_checks::nemotron_live -- --ignored --nocapture
-//! cargo test --release --lib perf_checks::nemotron_offline -- --ignored --nocapture
-//! cargo test --release --lib perf_checks::vad_ -- --ignored --nocapture
+//! cargo test --release --lib perf_checks::parakeet_segments -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! The other checks: `whisper_segments`, `vad_tracks`, `vad_live`, `nemotron_live`,
+//! `nemotron_offline`. Run one at a time (`--test-threads=1`): CPU time is measured for the whole
+//! process, so checks running side by side would count each other's work.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -252,8 +252,10 @@ fn vad_live() {
     let input = Input::load();
     let seconds = env_number("MEETILY_PERF_VAD_SECONDS").unwrap_or(60) as usize;
     let first = env_number("MEETILY_PERF_VAD_START").unwrap_or(960) as usize;
-    let start = (first * SAMPLE_RATE as usize).min(input.mic.len());
-    let end = (start + seconds * SAMPLE_RATE as usize).min(input.mic.len()).min(input.system.len());
+    let length = input.mic.len().min(input.system.len());
+    let start = (first * SAMPLE_RATE as usize).min(length);
+    let end = (start + seconds * SAMPLE_RATE as usize).min(length);
+    assert!(end > start, "MEETILY_PERF_VAD_START is past the end of the recording");
     let make = || {
         let mut vad = ContinuousVadProcessor::new_with_thresholds(SAMPLE_RATE as u32, 800, 0.20, 0.10).expect("VAD");
         vad.set_max_speech_duration_ms(6000);
