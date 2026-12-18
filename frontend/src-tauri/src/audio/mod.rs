@@ -55,6 +55,9 @@ pub mod constants;
 // Retranscription module (re-process stored audio with different settings)
 pub mod retranscription;
 
+// Mutes call audio picked up by the microphone before the post-call pass
+pub mod echo_gate;
+
 // Import module (import external audio files as new meetings)
 pub mod import;
 

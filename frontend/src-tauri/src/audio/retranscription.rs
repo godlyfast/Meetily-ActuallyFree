@@ -1,6 +1,7 @@
 // Retranscription module - allows re-processing stored audio with different settings
 
 use crate::audio::decoder::decode_audio_file;
+use crate::audio::echo_gate::mute_system_echo;
 use crate::audio::vad::get_speech_chunks_with_thresholds_and_progress;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
@@ -186,8 +187,16 @@ fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     Err(anyhow!("No audio file found in: {}", folder.display()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SourceRole {
+    Microphone,
+    System,
+    Mixed,
+}
+
 struct RetranscriptionSource {
     path: PathBuf,
+    role: SourceRole,
     label: &'static str,
     speaker_hint: Option<&'static str>,
     positive_threshold: f32,
@@ -202,6 +211,7 @@ fn find_retranscription_sources(folder: &Path, fallback: &Path) -> Vec<Retranscr
     if mic_path.is_file() && system_path.is_file() {
         sources.push(RetranscriptionSource {
             path: mic_path,
+            role: SourceRole::Microphone,
             label: "microphone",
             speaker_hint: Some("You"),
             positive_threshold: 0.20,
@@ -209,6 +219,7 @@ fn find_retranscription_sources(folder: &Path, fallback: &Path) -> Vec<Retranscr
         });
         sources.push(RetranscriptionSource {
             path: system_path,
+            role: SourceRole::System,
             label: "system audio",
             speaker_hint: Some("Guest"),
             positive_threshold: 0.50,
@@ -218,6 +229,7 @@ fn find_retranscription_sources(folder: &Path, fallback: &Path) -> Vec<Retranscr
     if sources.is_empty() {
         sources.push(RetranscriptionSource {
             path: fallback.to_path_buf(),
+            role: SourceRole::Mixed,
             label: "mixed audio",
             speaker_hint: None,
             positive_threshold: 0.50,
@@ -284,7 +296,10 @@ async fn run_retranscription<R: Runtime>(
     let mut speech_segments = Vec::new();
 
     // Retained source tracks prevent one speaker from masking the other. Older
-    // recordings fall back to the mixed playback file.
+    // recordings fall back to the mixed playback file. Every track is decoded before
+    // speech detection: the microphone track is first cleaned of the call audio it
+    // picked up, and that needs the system track.
+    let mut decoded_sources = Vec::with_capacity(source_count);
     for (source_index, source) in sources.into_iter().enumerate() {
         if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
             return Err(anyhow!("Retranscription cancelled"));
@@ -294,7 +309,7 @@ async fn run_retranscription<R: Runtime>(
             &app,
             &meeting_id,
             "decoding",
-            (5.0 + (source_index as f32 / source_count as f32) * 20.0) as u32,
+            (5.0 + (source_index as f32 / source_count as f32) * 5.0) as u32,
             &format!("Decoding {}...", source.label),
         );
 
@@ -311,17 +326,50 @@ async fn run_retranscription<R: Runtime>(
         let audio_samples = tokio::task::spawn_blocking(move || decoded.to_whisper_format())
             .await
             .map_err(|e| anyhow!("Resample task panicked: {}", e))?;
+        decoded_sources.push((source, audio_samples));
+    }
+
+    let position = |role| decoded_sources.iter().position(|(source, _)| source.role == role);
+    if let (Some(mic_index), Some(system_index)) = (position(SourceRole::Microphone), position(SourceRole::System)) {
+        emit_progress(&app, &meeting_id, "decoding", 10, "Removing call audio from the microphone...");
+        let mut mic = std::mem::take(&mut decoded_sources[mic_index].1);
+        let system = std::mem::take(&mut decoded_sources[system_index].1);
+        let (mic, system, report) = tokio::task::spawn_blocking(move || {
+            let report = mute_system_echo(&mut mic, &system);
+            (mic, system, report)
+        })
+        .await
+        .map_err(|e| anyhow!("Echo gate task panicked: {}", e))?;
+        decoded_sources[mic_index].1 = mic;
+        decoded_sources[system_index].1 = system;
+        match report.delay_samples {
+            Some(delay) => info!(
+                "Microphone repeats the call audio {:.0} ms later ({} of {} stretches); muted {:.1}s of it",
+                delay as f64 / 16.0,
+                report.copy_chunks,
+                report.checked_chunks,
+                report.muted_samples as f64 / 16_000.0
+            ),
+            None => info!(
+                "No call audio found in the microphone track ({} of {} stretches); nothing muted",
+                report.copy_chunks, report.checked_chunks
+            ),
+        }
+    }
+
+    for (source_index, (source, audio_samples)) in decoded_sources.into_iter().enumerate() {
+        if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+            return Err(anyhow!("Retranscription cancelled"));
+        }
+
         let app_for_vad = app.clone();
         let meeting_id_for_vad = meeting_id.clone();
         let source_label = source.label;
         let speaker_hint = source.speaker_hint;
         let positive_threshold = source.positive_threshold;
         let negative_threshold = source.negative_threshold;
-        let source_progress_span = 20.0 / source_count as f32;
-        let source_progress_start = 5.0
-            + source_index as f32 * source_progress_span
-            + source_progress_span / 2.0;
-        let vad_progress_span = source_progress_span / 2.0;
+        let vad_progress_span = 15.0 / source_count as f32;
+        let source_progress_start = 10.0 + source_index as f32 * vad_progress_span;
 
         let mut source_segments = tokio::task::spawn_blocking(move || {
             get_speech_chunks_with_thresholds_and_progress(
@@ -1285,6 +1333,8 @@ mod tests {
 
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].label, "microphone");
+        assert_eq!(sources[0].role, SourceRole::Microphone);
+        assert_eq!(sources[1].role, SourceRole::System);
         assert_eq!(sources[0].positive_threshold, 0.20);
         assert_eq!(sources[0].negative_threshold, 0.10);
         assert_eq!(sources[1].label, "system audio");
