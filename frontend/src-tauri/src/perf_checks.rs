@@ -14,7 +14,9 @@
 //! ```text
 //! cargo test --release --lib perf_checks::parakeet -- --ignored --nocapture
 //! cargo test --release --lib perf_checks::whisper  -- --ignored --nocapture
-//! cargo test --release --lib perf_checks::nemotron -- --ignored --nocapture
+//! cargo test --release --lib perf_checks::nemotron_live -- --ignored --nocapture
+//! cargo test --release --lib perf_checks::nemotron_offline -- --ignored --nocapture
+//! cargo test --release --lib perf_checks::vad_ -- --ignored --nocapture
 //! ```
 
 use std::path::PathBuf;
@@ -173,11 +175,11 @@ fn parakeet_segments() {
         texts.push(result.text);
         std::thread::sleep(input.pace);
     }
+    run.report("parakeet");
     report_gpu_memory("parakeet");
     if let Ok(path) = std::env::var("MEETILY_PERF_DUMP") {
         std::fs::write(&path, serde_json::to_vec(&texts).unwrap()).unwrap_or_else(|error| panic!("write {path}: {error}"));
     }
-    run.report("parakeet");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -217,22 +219,65 @@ async fn whisper_segments() {
     run.report(&format!("whisper model={model_name}"));
 }
 
-/// Speech detection (Silero VAD) over each whole track, as the post-call pass runs it. The live
-/// pipeline runs the same model on both tracks continuously, so this is also its cost per second.
+/// Speech detection (Silero VAD) over each whole track, as the post-call pass runs it: 2000 ms
+/// redemption, thresholds 0.20/0.10 for the microphone and 0.50/0.35 for system audio.
 #[test]
 #[ignore = "Timing check: needs MEETILY_PERF_AUDIO_DIR"]
 fn vad_tracks() {
     let input = Input::load();
     let mut run = Run::start();
-    for (track, samples) in [("mic", &input.mic), ("system", &input.system)] {
+    for (track, samples, positive, negative) in [("mic", &input.mic, 0.20, 0.10), ("system", &input.system, 0.50, 0.35)] {
         let call = Instant::now();
-        let segments = crate::audio::vad::get_speech_chunks(samples, 400).expect("VAD");
+        let segments =
+            crate::audio::vad::get_speech_chunks_with_thresholds_and_progress(samples, 2000, positive, negative, |_, _| true)
+                .expect("VAD");
         let elapsed = call.elapsed();
         let audio_s = samples.len() as f64 / SAMPLE_RATE;
         println!("PERF vad track={track} audio_s={audio_s:.1} s={:.2} segments={}", elapsed.as_secs_f64(), segments.len());
         run.record(audio_s, elapsed, "");
     }
     run.report("vad");
+}
+
+/// Live speech detection as the recording pipeline runs it: one VAD per track (thresholds
+/// 0.20/0.10, 800 ms redemption, 6 s cap), both fed 50 ms windows in real time. Idle CPU between
+/// calls (spinning threads) is part of what is measured. The window starts at
+/// `MEETILY_PERF_VAD_START` seconds (default 960, a stretch where both tracks carry speech).
+#[test]
+#[ignore = "Timing check: needs MEETILY_PERF_AUDIO_DIR"]
+fn vad_live() {
+    use crate::audio::vad::ContinuousVadProcessor;
+    const WINDOW: usize = 800;
+
+    let input = Input::load();
+    let seconds = env_number("MEETILY_PERF_VAD_SECONDS").unwrap_or(60) as usize;
+    let first = env_number("MEETILY_PERF_VAD_START").unwrap_or(960) as usize;
+    let start = (first * SAMPLE_RATE as usize).min(input.mic.len());
+    let end = (start + seconds * SAMPLE_RATE as usize).min(input.mic.len()).min(input.system.len());
+    let make = || {
+        let mut vad = ContinuousVadProcessor::new_with_thresholds(SAMPLE_RATE as u32, 800, 0.20, 0.10).expect("VAD");
+        vad.set_max_speech_duration_ms(6000);
+        vad
+    };
+    let (mut mic_vad, mut system_vad) = (make(), make());
+
+    let mut run = Run::start();
+    let mut segments = 0;
+    let began = Instant::now();
+    for (index, (mic, system)) in
+        input.mic[start..end].chunks(WINDOW).zip(input.system[start..end].chunks(WINDOW)).enumerate()
+    {
+        let due = Duration::from_secs_f64((index * WINDOW) as f64 / SAMPLE_RATE);
+        std::thread::sleep(due.saturating_sub(began.elapsed()));
+        let call = Instant::now();
+        segments += mic_vad.process_audio(mic).expect("mic VAD").len();
+        segments += system_vad.process_audio(system).expect("system VAD").len();
+        run.record(0.0, call.elapsed(), "");
+    }
+    run.audio_s = (end - start) as f64 / SAMPLE_RATE;
+    run.report("vad-live");
+    segments += mic_vad.flush().expect("mic VAD").len() + system_vad.flush().expect("system VAD").len();
+    println!("PERF vad-live segments={segments}");
 }
 
 /// Live speaker detection, fed the way the live worker feeds it: 50 ms windows in real time.
@@ -270,7 +315,10 @@ fn nemotron_live() {
         }
     }
     run.audio_s = (end - start) as f64 / SAMPLE_RATE;
+    run.report("nemotron-live");
     report_gpu_memory("nemotron-live");
+    // The live worker flushes when recording stops; do the same (untimed) so the dump is complete.
+    segments.extend(model.flush().expect("flush"));
     dump_segments(&[(
         "system",
         segments
@@ -278,7 +326,6 @@ fn nemotron_live() {
             .map(|s| [s.start as f64 / SAMPLE_RATE, s.end as f64 / SAMPLE_RATE, s.speaker_id as f64])
             .collect(),
     )]);
-    run.report("nemotron-live");
 }
 
 /// Post-call speaker detection as `diarize_meeting` runs it with Nemotron: one model for the
@@ -312,7 +359,7 @@ fn nemotron_offline() {
         run.record(audio_s, elapsed, "");
         tracks.push((track, result.segments.iter().map(|s| [s.start as f64, s.end as f64, s.speaker as f64]).collect()));
     }
+    run.report("nemotron-offline");
     report_gpu_memory("nemotron-offline");
     dump_segments(&tracks);
-    run.report("nemotron-offline");
 }
