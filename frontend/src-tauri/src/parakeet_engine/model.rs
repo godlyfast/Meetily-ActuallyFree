@@ -375,9 +375,15 @@ impl ParakeetModel {
     }
 
     fn new_with_backend<P: AsRef<Path>>(model_dir: P, quantized: bool, gpu: bool) -> Result<Self, ParakeetError> {
-        let encoder = Self::init_session(&model_dir, "encoder-model", None, quantized, gpu)?;
-        let decoder_joint = Self::init_session(&model_dir, "decoder_joint-model", None, quantized, false)?;
-        let preprocessor = Self::init_session(&model_dir, "nemo128", None, false, false)?;
+        // CPU sessions: a few threads for the encoder, one each for the two small models.
+        // ONNX Runtime's defaults (a thread per core in every session, parallel node execution,
+        // spinning workers) kept about 27 of 32 logical CPUs busy for 0.4 s per 5 s segment.
+        // These settings measured 0.15 s and 3% of that CPU time (`perf_checks::parakeet_segments`);
+        // 2 encoder threads were slower, 6 and 8 no faster.
+        let encoder_threads = (!gpu).then(|| std::thread::available_parallelism().map_or(4, |cores| cores.get().min(4)));
+        let encoder = Self::init_session(&model_dir, "encoder-model", encoder_threads, quantized, gpu)?;
+        let decoder_joint = Self::init_session(&model_dir, "decoder_joint-model", Some(1), quantized, false)?;
+        let preprocessor = Self::init_session(&model_dir, "nemo128", Some(1), false, false)?;
 
         let (vocab, blank_idx) = Self::load_vocab(&model_dir)?;
         let vocab_size = vocab.len();
@@ -466,16 +472,20 @@ impl ParakeetModel {
             regular_name
         };
 
+        // Nodes run sequentially: parallel execution was slower and cost more CPU on the CPU
+        // provider, and it was already off for DirectML.
         let mut builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_execution_providers(providers)?
-            .with_parallel_execution(!gpu)?
+            .with_parallel_execution(false)?
             .with_memory_pattern(!gpu)?;
 
         if let Some(threads) = intra_threads {
-            builder = builder
-                .with_intra_threads(threads)?
-                .with_inter_threads(threads)?;
+            builder = builder.with_intra_threads(threads)?;
+        }
+        if !gpu {
+            // Idle workers sleep instead of spinning: same speed, about half the CPU time.
+            builder = builder.with_intra_op_spinning(false)?;
         }
 
         #[cfg(test)]
