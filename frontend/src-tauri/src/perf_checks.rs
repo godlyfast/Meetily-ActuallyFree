@@ -8,16 +8,18 @@
 //! each call, to mimic a live meeting; idle CPU from spinning threads then shows up in `cpu_s`),
 //! `MEETILY_PERF_NEMOTRON_SECONDS` (length of the live speaker-detection run, default 60),
 //! `MEETILY_PERF_DUMP` (file to write the speaker segments or transcribed texts to, as JSON, for
-//! comparing runs).
+//! comparing runs), `MEETILY_PERF_ECHO_GATE=0` (post-call checks: keep the call audio the
+//! microphone picked up, as before `audio::echo_gate`).
 //! GPU memory held by the test process is reported when `nvidia-smi` is available.
 //!
 //! ```text
 //! cargo test --release --lib perf_checks::parakeet_segments -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! The other checks: `whisper_segments`, `vad_tracks`, `vad_live`, `nemotron_live`,
-//! `nemotron_offline`, `live_replay`. Run one at a time (`--test-threads=1`): CPU time is measured
-//! for the whole process, so checks running side by side would count each other's work.
+//! The other checks: `whisper_segments`, `vad_tracks`, `post_call_duplicates`,
+//! `echo_gate_removed_words`, `vad_live`, `nemotron_live`, `nemotron_offline`, `live_replay`. Run
+//! one at a time (`--test-threads=1`): CPU time is measured for the whole process, so checks
+//! running side by side would count each other's work.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -220,19 +222,47 @@ async fn whisper_segments() {
     run.report(&format!("whisper model={model_name}"));
 }
 
-/// Speech detection (Silero VAD) over each whole track, as the post-call pass runs it: 2000 ms
-/// redemption, thresholds 0.20/0.10 for the microphone and 0.50/0.35 for system audio.
+/// The microphone track as the post-call pass sees it: the call audio it picked up is muted
+/// (`audio::echo_gate`), unless `MEETILY_PERF_ECHO_GATE=0`.
+fn post_call_mic(input: &Input) -> Vec<f32> {
+    let mut mic = input.mic.clone();
+    if std::env::var("MEETILY_PERF_ECHO_GATE").as_deref() == Ok("0") {
+        println!("PERF echo_gate off");
+        return mic;
+    }
+    let started = Instant::now();
+    let report = crate::audio::echo_gate::mute_system_echo(&mut mic, &input.system);
+    println!(
+        "PERF echo_gate s={:.2} delay_samples={} copy_chunks={}/{} muted_s={:.1}",
+        started.elapsed().as_secs_f64(),
+        report.delay_samples.map_or_else(|| "none".to_string(), |delay| delay.to_string()),
+        report.copy_chunks,
+        report.checked_chunks,
+        report.muted_samples as f64 / SAMPLE_RATE,
+    );
+    mic
+}
+
+/// Post-call speech detection over one whole track: 2000 ms redemption, thresholds 0.20/0.10 for
+/// the microphone and 0.50/0.35 for system audio.
+fn post_call_speech(samples: &[f32], track: &str) -> Vec<crate::audio::vad::SpeechSegment> {
+    let (positive, negative) = if track == "mic" { (0.20, 0.10) } else { (0.50, 0.35) };
+    crate::audio::vad::get_speech_chunks_with_thresholds_and_progress(samples, 2000, positive, negative, |_, _| true)
+        .expect("VAD")
+}
+
+/// Speech detection (Silero VAD) over each whole track, as the post-call pass runs it, after
+/// muting the call audio in the microphone track.
 #[test]
 #[ignore = "Timing check: needs MEETILY_PERF_AUDIO_DIR"]
 fn vad_tracks() {
     let input = Input::load();
+    let mic = post_call_mic(&input);
     let mut run = Run::start();
     let mut tracks = Vec::new();
-    for (track, samples, positive, negative) in [("mic", &input.mic, 0.20, 0.10), ("system", &input.system, 0.50, 0.35)] {
+    for (track, samples) in [("mic", &mic), ("system", &input.system)] {
         let call = Instant::now();
-        let segments =
-            crate::audio::vad::get_speech_chunks_with_thresholds_and_progress(samples, 2000, positive, negative, |_, _| true)
-                .expect("VAD");
+        let segments = post_call_speech(samples, track);
         let elapsed = call.elapsed();
         let audio_s = samples.len() as f64 / SAMPLE_RATE;
         println!("PERF vad track={track} audio_s={audio_s:.1} s={:.2} segments={}", elapsed.as_secs_f64(), segments.len());
@@ -241,6 +271,198 @@ fn vad_tracks() {
     }
     run.report("vad");
     dump_segments(&tracks);
+}
+
+/// One transcribed speech segment: times in seconds from the start of the recording, words
+/// lower-cased with punctuation removed, each with the time it starts.
+struct Transcript {
+    start: f64,
+    end: f64,
+    words: Vec<(f64, String)>,
+}
+
+impl Transcript {
+    fn texts(&self) -> Vec<&str> {
+        self.words.iter().map(|(_, word)| word.as_str()).collect()
+    }
+}
+
+/// The post-call transcript of one track: speech detection as in `vad_tracks`, segments over 25 s
+/// split and short or silent ones skipped as the app does, then Parakeet.
+fn transcribe_post_call(
+    model: &mut crate::parakeet_engine::ParakeetModel,
+    run: &mut Run,
+    samples: &[f32],
+    track: &str,
+) -> Vec<Transcript> {
+    let mut transcripts = Vec::new();
+    for found in post_call_speech(samples, track) {
+        let pieces = if found.samples.len() > 25 * 16_000 {
+            crate::audio::common::split_segment_at_silence(&found, 25 * 16_000)
+        } else {
+            vec![found]
+        };
+        for segment in pieces {
+            let length = segment.samples.len();
+            let rms = (segment.samples.iter().map(|s| s * s).sum::<f32>() / length.max(1) as f32).sqrt();
+            let peak = segment.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            if length < 1600 || (rms < 0.005 && peak < 0.01) {
+                continue;
+            }
+            let (start, end) = (segment.start_timestamp_ms / 1000.0, segment.end_timestamp_ms / 1000.0);
+            let call = Instant::now();
+            let result = model.transcribe_samples(segment.samples, None).expect("transcribe");
+            run.record(end - start, call.elapsed(), &result.text);
+            // A token starting with a space starts a word (Parakeet's vocabulary marks word starts).
+            let mut words: Vec<(f64, String)> = Vec::new();
+            for (token, &time) in result.tokens.iter().zip(&result.timestamps) {
+                if words.is_empty() || token.starts_with(' ') {
+                    words.push((start + f64::from(time), String::new()));
+                }
+                let word = &mut words.last_mut().expect("a word was started").1;
+                word.extend(token.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase));
+            }
+            words.retain(|(_, word)| !word.is_empty());
+            transcripts.push(Transcript { start, end, words });
+        }
+    }
+    transcripts
+}
+
+fn load_parakeet() -> crate::parakeet_engine::ParakeetModel {
+    crate::parakeet_engine::ParakeetModel::new(env_path("MEETILY_PARAKEET_TEST_MODEL"), true).expect("load Parakeet model")
+}
+
+/// The post-call transcript of both tracks, then how much of the microphone transcript repeats the
+/// system track. A microphone word counts as repeated when it is part of a run of three words that
+/// also occurs in a system segment within 2 s of it. Prints counts only, never text.
+#[test]
+#[ignore = "Timing check: needs MEETILY_PERF_AUDIO_DIR and MEETILY_PARAKEET_TEST_MODEL"]
+fn post_call_duplicates() {
+    use std::collections::HashSet;
+
+    let input = Input::load();
+    let mic = post_call_mic(&input);
+    let mut model = load_parakeet();
+    let mut run = Run::start();
+    let mics = transcribe_post_call(&mut model, &mut run, &mic, "mic");
+    let systems = transcribe_post_call(&mut model, &mut run, &input.system, "system");
+    run.report("post_call");
+
+    let system_texts: Vec<Vec<&str>> = systems.iter().map(Transcript::texts).collect();
+    let (mut mic_words, mut repeated, mut mostly_repeated) = (0, 0, 0);
+    for transcript in &mics {
+        let words = transcript.texts();
+        let nearby: HashSet<&[&str]> = systems
+            .iter()
+            .zip(&system_texts)
+            .filter(|(system, _)| system.start < transcript.end + 2.0 && system.end > transcript.start - 2.0)
+            .flat_map(|(_, texts)| texts.windows(3))
+            .collect();
+        let mut marked = vec![false; words.len()];
+        for (i, trigram) in words.windows(3).enumerate() {
+            if nearby.contains(trigram) {
+                marked[i..i + 3].fill(true);
+            }
+        }
+        let count = marked.iter().filter(|&&m| m).count();
+        mic_words += words.len();
+        repeated += count;
+        if words.len() >= 3 && 2 * count >= words.len() {
+            mostly_repeated += 1;
+        }
+    }
+    println!(
+        "PERF duplicates mic_segments={} mic_words={mic_words} repeated_words={repeated} other_words={} \
+         mostly_repeated_segments={mostly_repeated} system_segments={} system_words={}",
+        mics.len(),
+        mic_words - repeated,
+        systems.len(),
+        system_texts.iter().map(Vec::len).sum::<usize>(),
+    );
+}
+
+/// What the echo gate takes out of the microphone transcript. Transcribes the microphone track
+/// without the gate and splits its words by whether they start in audio the gate mutes. For each
+/// group, the share of words that also occur on the system track within 3 s: near 100 % for the
+/// copy, and for the words kept it shows how often a word matches by chance. Removed words without
+/// an exact match are split again by whether a system word within 3 s is spelled almost the same
+/// (the copy heard less clearly), and the rest by whether an exactly matched removed word lies
+/// within 1.5 s (inside a stretch of the copy) or not (possibly the user's own speech). For
+/// matching only, system speech is detected with the microphone's lower thresholds, so quiet
+/// speech of the other side is transcribed on both tracks. Counts only.
+#[test]
+#[ignore = "Timing check: needs MEETILY_PERF_AUDIO_DIR and MEETILY_PARAKEET_TEST_MODEL"]
+fn echo_gate_removed_words() {
+    let input = Input::load();
+    let mut gated = input.mic.clone();
+    crate::audio::echo_gate::mute_system_echo(&mut gated, &input.system);
+    // Muted: the gated sample is silenced where the original was not.
+    let muted_at = |time: f64| {
+        let i = (time * SAMPLE_RATE) as usize;
+        i < gated.len() && gated[i] == 0.0 && input.mic[i] != 0.0
+    };
+
+    let mut model = load_parakeet();
+    let mut run = Run::start();
+    let mics = transcribe_post_call(&mut model, &mut run, &input.mic, "mic");
+    let systems = transcribe_post_call(&mut model, &mut run, &input.system, "mic");
+    run.report("post_call");
+
+    let system_words: Vec<&(f64, String)> = systems.iter().flat_map(|t| &t.words).collect();
+    let said_on_system = |(time, word): &(f64, String), close: fn(&str, &str) -> bool| {
+        system_words.iter().any(|(t, w)| (t - time).abs() <= 3.0 && close(w, word))
+    };
+    let (mut removed, mut removed_matched, mut removed_near, mut kept, mut kept_matched) = (0, 0, 0, 0, 0);
+    let mut unmatched_times = Vec::new();
+    let mut matched_times = Vec::new();
+    for word in mics.iter().flat_map(|t| &t.words) {
+        let matched = usize::from(said_on_system(word, |a, b| a == b));
+        if muted_at(word.0) {
+            removed += 1;
+            removed_matched += matched;
+            if matched == 1 {
+                matched_times.push(word.0);
+            } else if said_on_system(word, nearly_same_word) {
+                removed_near += 1;
+            } else {
+                unmatched_times.push(word.0);
+            }
+        } else {
+            kept += 1;
+            kept_matched += matched;
+        }
+    }
+    let inside_copy = unmatched_times
+        .iter()
+        .filter(|&&time| matched_times.iter().any(|&t| (t - time).abs() <= 1.5))
+        .count();
+    let share = |part: usize, whole: usize| 100.0 * part as f64 / whole.max(1) as f64;
+    println!(
+        "PERF removed_words={removed} said_on_system={removed_matched} ({:.0}%) nearly_on_system={removed_near} \
+         not_on_system={} of_which_inside_copy={inside_copy} alone={} kept_words={kept} \
+         kept_said_on_system={kept_matched} ({:.0}%)",
+        share(removed_matched, removed),
+        unmatched_times.len(),
+        unmatched_times.len() - inside_copy,
+        share(kept_matched, kept),
+    );
+}
+
+/// Two words that differ by at most one edit per three letters (at least one edit).
+fn nearly_same_word(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (row[j + 1] + 1).min(row[j] + 1).min(diagonal + usize::from(ca != cb));
+            diagonal = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()] <= (a.len().max(b.len()) / 3).max(1)
 }
 
 fn speech_rows(segments: &[crate::audio::vad::SpeechSegment]) -> Vec<[f64; 3]> {
