@@ -409,7 +409,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
             <span className="text-xs text-af-warning">Paused</span>
           ) : (
             <>
-              <span className="h-2 w-2 animate-af-breathe rounded-full bg-af-accent" />
+              <span className="h-2 w-2 rounded-full bg-af-accent" />
               <span className="text-xs">Listening…</span>
             </>
           )}
@@ -429,7 +429,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
           isRecording ? (
             <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="mt-16 flex flex-col items-center text-center">
               <span className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-af-accent/[0.12] text-af-accent">
-                <Mic className={cn('h-4 w-4', !isPaused && 'animate-af-breathe')} />
+                <Mic className="h-4 w-4" />
               </span>
               <p className="text-sm font-medium text-af-text">{isPaused ? 'Recording paused' : 'Listening for speech…'}</p>
               <p className="mt-1 text-xs text-af-text-3">{isPaused ? 'Resume to keep transcribing.' : 'Lines appear here as people talk.'}</p>

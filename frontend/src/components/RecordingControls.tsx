@@ -452,7 +452,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
               className="af-record-button relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full transition-[background,transform] duration-200 active:scale-95 disabled:active:scale-100"
             >
               {isRecording && !isPaused && !isStopping && !isProcessing && (
-                <span className="pointer-events-none absolute -inset-1 animate-pulse rounded-full border border-af-record/50" />
+                <span className="pointer-events-none absolute -inset-1 rounded-full border border-af-record/50" />
               )}
               {busy ? (
                 <Spinner size={20} className="text-white" />

@@ -61,7 +61,6 @@ export function RecordingPill() {
           aria-label="Back to the live recording"
         >
           <span className="relative flex h-2.5 w-2.5">
-            {!isPaused && <span className="absolute inset-0 animate-ping rounded-full bg-af-record/60" />}
             <span className={cn('relative h-2.5 w-2.5 rounded-full', isPaused ? 'bg-af-warning' : 'bg-af-record')} />
           </span>
           <span className="font-medium text-af-text">{isStopping ? 'Stopping' : isPaused ? 'Paused' : 'Recording'}</span>

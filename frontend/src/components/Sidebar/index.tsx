@@ -390,8 +390,7 @@ const Sidebar: React.FC = () => {
               >
                 <RailIcon>
                   <span className="relative flex h-2.5 w-2.5">
-                    {!isPaused && <span className="absolute inset-0 animate-ping rounded-full bg-white/70" />}
-                    <span className="relative h-2.5 w-2.5 rounded-full bg-white" />
+                    <span className={cn('relative h-2.5 w-2.5 rounded-full', isPaused ? 'border-2 border-white' : 'bg-white')} />
                   </span>
                 </RailIcon>
                 <RailLabel expanded={expanded} className="justify-between pr-3">
