@@ -198,7 +198,8 @@ impl StreamCallbacks {
         Self(Arc::new(AtomicU8::new(Self::OUTPUT_OPENING)), Arc::downgrade(state))
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    // Linux PipeWire/Pulse streams are live as soon as they start.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn live() -> Self {
         Self(Arc::new(AtomicU8::new(Self::LIVE)), std::sync::Weak::new())
     }
@@ -369,7 +370,7 @@ impl AudioStream {
             let stream = super::linux_stream::LinuxStream::start(
                 device.clone(), state, device_type, recording_sender,
             ).await?;
-            return Ok(Self { device, backend: StreamBackend::Pulse(stream), capture: None });
+            return Ok(Self { callbacks: StreamCallbacks::live(), device, backend: StreamBackend::Pulse(stream), capture: None });
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -1252,9 +1253,14 @@ impl AudioStreamManager {
     /// Stop all audio streams
     #[cfg(target_os = "linux")]
     pub async fn replace_linux_source(&mut self, device: Arc<AudioDevice>, role: DeviceType) -> Result<bool> {
-        let slot = if role == DeviceType::Microphone { &mut self.microphone_stream } else { &mut self.system_stream };
-        let previous = slot.as_ref().map(|stream| stream.device.clone());
-        if let Some(stream) = slot.take() {
+        let mic = role == DeviceType::Microphone;
+        // Linux system capture is always installed with the Output scope.
+        let put = move |manager: &mut Self, stream: AudioStream| {
+            if mic { manager.microphone_stream = Some(stream) } else { manager.system_stream = Some((SystemScope::Output, stream)) }
+        };
+        let current = if mic { self.microphone_stream.take() } else { self.system_stream.take().map(|(_, stream)| stream) };
+        let previous = current.as_ref().map(|stream| stream.device.clone());
+        if let Some(stream) = current {
             if let Err(error) = stream.stop() {
                 self.state.report_linux_fatal(super::recording_state::AudioError::StreamFailed);
                 return Err(error);
@@ -1262,8 +1268,8 @@ impl AudioStreamManager {
         }
         match AudioStream::create(device.clone(), self.state.clone(), role.clone(), None).await {
             Ok(stream) => {
-                *slot = Some(stream);
-                if role == DeviceType::Microphone { self.state.set_microphone_device(device); }
+                put(self, stream);
+                if mic { self.state.set_microphone_device(device); }
                 else { self.state.set_system_device(device); }
                 self.state.set_capture_active(role, true);
                 Ok(true)
@@ -1272,7 +1278,7 @@ impl AudioStreamManager {
                 // Roll back only this source; the other source never stops.
                 if let Some(previous) = previous {
                     match AudioStream::create(previous, self.state.clone(), role.clone(), None).await {
-                        Ok(stream) => *slot = Some(stream),
+                        Ok(stream) => put(self, stream),
                         Err(restore) => {
                             log::error!("Could not restore Linux source after switch: {}", restore);
                             self.state.report_linux_fatal(super::recording_state::AudioError::StreamFailed);
