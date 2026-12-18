@@ -24,13 +24,14 @@ import { ChevronDown, Layers, Minimize2, Mic, Pause, Play, Square } from 'lucide
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import Analytics from '@/lib/analytics';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
+import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
+import type { InitialMutes } from '@/services/recordingService';
 import { useConfig } from '@/contexts/ConfigContext';
 import { usePlatform } from '@/hooks/usePlatform';
 import { usePendingGroup } from '@/hooks/usePendingGroup';
-import { deviceDisplayName, UNAVAILABLE_DEVICE_VALUE, type AudioDeviceOption } from '@/lib/audio-devices';
+import { toDeviceOptionValue, UNAVAILABLE_DEVICE_VALUE, type AudioDeviceOption } from '@/lib/audio-devices';
 import type { RecordingPreferences } from '@/components/RecordingSettings';
-import type { SelectedDevices } from '@/components/DeviceSelection';
+import { patchRecordingPreferences } from '@/lib/recording-preferences';
 import { RecordingVoiceLane } from '@/components/RecordingVoiceLane';
 import { AppAudioSource, useAppAudioSupported } from '@/components/recording/AppAudioSource';
 import { useAppAudio } from '@/hooks/useAppAudio';
@@ -44,10 +45,11 @@ interface RecordingControlsProps {
   isRecording: boolean;
   onRecordingStop: (callApi?: boolean) => void;
   onRecordingStart: () => Promise<void> | void;
+  idleMutes: InitialMutes;
+  onToggleIdleMute: (source: keyof InitialMutes) => void;
   onTranscriptionError?: (message: string) => void;
   /** Called the moment Stop is pressed. */
   onStopInitiated?: () => void;
-  isRecordingDisabled: boolean;
   selectedDevices?: {
     micDevice: string | null;
     systemDevice: string | null;
@@ -87,9 +89,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   isRecording,
   onRecordingStop,
   onRecordingStart,
+  idleMutes,
+  onToggleIdleMute,
   onTranscriptionError,
   onStopInitiated,
-  isRecordingDisabled,
   selectedDevices,
 }) => {
   // Pause and mute live in the shared context so the tray and minibar agree.
@@ -100,28 +103,25 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   // Phase text from useRecordingStart ("Preparing transcription model…").
   const startupMessage = recordingState.statusMessage;
 
-  const { selectedDevices: savedDevices, setSelectedDevices } = useConfig();
+  const { selectedDevices: savedDevices, outputSwitch, selectDevice, retireDeviceSwitches } = useConfig();
   const activeDevices = savedDevices ?? selectedDevices;
   const platform = usePlatform();
   const isMacOS = platform === 'macos';
-  const isLinux = platform === 'linux';
   // All computer audio, or only chosen apps (Settings > Recording has it too).
   const appAudio = useAppAudio();
   const appAudioSupported = useAppAudioSupported();
-  const onlyChosenApps = appAudioSupported && appAudio.onlyApps && appAudio.targets.length > 0;
+  // A live endpoint attempt belongs to ordinary capture, even if Settings
+  // changed the next recording's app choice while this page was unmounted.
+  const onlyChosenApps = !outputSwitch && appAudioSupported && appAudio.onlyApps && appAudio.targets.length > 0;
   const [audioDevices, setAudioDevices] = useState<AudioDeviceOption[]>([]);
   const [openLane, setOpenLane] = useState<'mic' | 'output' | null>(null);
   const [micGain, setMicGain] = useState(1);
   const [systemGain, setSystemGain] = useState(1);
-  const saveChain = useRef(Promise.resolve());
   const gainTimer = useRef<number | null>(null);
   const pendingGain = useRef<{ which: 'mic' | 'system'; value: number } | null>(null);
-  // Mutes chosen before recording apply the moment it starts.
-  const [idleMicMuted, setIdleMicMuted] = useState(false);
-  const [idleSystemMuted, setIdleSystemMuted] = useState(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
-  const [isStarting, setIsStarting] = useState(false);
+  const isStarting = recordingState.status === RecordingStatus.STARTING;
   const [isStopping, setIsStopping] = useState(false);
   const [isPausing, setIsPausing] = useState(false);
   const [isResuming, setIsResuming] = useState(false);
@@ -130,6 +130,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
   const inputDevices = audioDevices.filter((device) => device.device_type === 'Input');
   const outputDevices = audioDevices.filter((device) => device.device_type === 'Output');
+  const switchedOutput = outputSwitch && toDeviceOptionValue({ name: outputSwitch.device_name, device_type: 'Output' });
+  const outputLost = outputSwitch?.status === 'failed';
 
   const loadAudioDevices = useCallback(async () => {
     try {
@@ -157,38 +159,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     });
   }, []);
 
-  const saveDevices = useCallback((next: SelectedDevices) => {
-    setSelectedDevices(next);
-    saveChain.current = saveChain.current.then(async () => {
-      const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
-      await invoke('set_recording_preferences', {
-        preferences: {
-          ...prefs,
-          preferred_mic_device: next.micDevice,
-          preferred_system_device: next.systemDevice,
-        },
-      });
-    }).catch((error) => {
-      console.error('Failed to save recording devices:', error);
-      toast.error('Could not save the audio device', { description: errorText(error) });
-    });
-  }, [setSelectedDevices]);
-
   const flushGain = useCallback(() => {
     const pending = pendingGain.current;
     if (!pending) return;
     pendingGain.current = null;
     const { which, value } = pending;
-    saveChain.current = saveChain.current.then(async () => {
-      const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
-      await invoke('set_recording_preferences', {
-        preferences: {
-          ...prefs,
-          mic_gain: which === 'mic' ? value : prefs.mic_gain,
-          system_gain: which === 'system' ? value : prefs.system_gain,
-        },
-      });
-    }).catch((error) => {
+    void patchRecordingPreferences(which === 'mic' ? { mic_gain: value } : { system_gain: value }).catch((error) => {
       console.error('Failed to save audio sensitivity:', error);
       toast.error('Could not save sensitivity');
     });
@@ -204,76 +180,19 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     else gainTimer.current = window.setTimeout(flushGain, 90);
   }, [flushGain]);
 
-  const applyLiveDevice = (kind: 'Microphone' | 'SystemAudio', value: string, previous: SelectedDevices, next: SelectedDevices) => {
-    saveDevices(next);
-    if (!isRecording || (value === 'default' && !isLinux)) return;
-    const failed = (description: string) => {
-      toast.error(kind === 'Microphone' ? 'Could not switch microphone' : 'Could not switch system audio', { description });
-      saveDevices(previous);
-    };
-    void invoke<boolean>('attempt_device_reconnect', {
-      deviceName: deviceDisplayName(value),
-      deviceType: kind,
-    }).then((ok) => {
-      if (!ok) failed('The recording is still using the previous device.');
-    }).catch((error) => {
-      console.error('Failed to switch audio device while recording:', error);
-      failed(errorText(error));
-    });
-  };
-
   const chooseMic = (value: string) => {
-    if (value === UNAVAILABLE_DEVICE_VALUE) return;
-    const previous: SelectedDevices = {
-      micDevice: activeDevices?.micDevice ?? null,
-      systemDevice: activeDevices?.systemDevice ?? null,
-    };
-    applyLiveDevice('Microphone', value, previous, {
-      micDevice: value === 'default' ? null : value,
-      systemDevice: previous.systemDevice,
-    });
+    if (value === UNAVAILABLE_DEVICE_VALUE || isStopping || recordingState.isStopping) return;
+    selectDevice('Microphone', value);
   };
 
   const chooseSystem = (value: string) => {
-    if (value === UNAVAILABLE_DEVICE_VALUE || isMacOS) return;
-    const previous: SelectedDevices = {
-      micDevice: activeDevices?.micDevice ?? null,
-      systemDevice: activeDevices?.systemDevice ?? null,
-    };
-    applyLiveDevice('SystemAudio', value, previous, {
-      micDevice: previous.micDevice,
-      systemDevice: value === 'default' ? null : value,
-    });
+    if (value === UNAVAILABLE_DEVICE_VALUE || isMacOS || onlyChosenApps || isStopping || recordingState.isStopping) return;
+    selectDevice('SystemAudio', value);
   };
 
   useEffect(() => {
     if (isStarting) setOpenLane(null);
   }, [isStarting]);
-
-  const wasRecording = useRef(false);
-  useEffect(() => {
-    if (isRecording && !wasRecording.current) {
-      if (idleMicMuted) void invoke('set_microphone_muted', { muted: true }).catch(() => undefined);
-      if (idleSystemMuted) void invoke('set_system_audio_muted', { muted: true }).catch(() => undefined);
-    }
-    if (!isRecording && wasRecording.current) {
-      setIdleMicMuted(false);
-      setIdleSystemMuted(false);
-    }
-    wasRecording.current = isRecording;
-  }, [idleMicMuted, idleSystemMuted, isRecording]);
-
-  const handleStartRecording = useCallback(async () => {
-    if (isStarting) return;
-    // Busy for the whole start sequence; loading the model can take a while.
-    setIsStarting(true);
-    await invoke('stop_audio_level_monitoring').catch(() => undefined);
-    try {
-      await onRecordingStart();
-    } finally {
-      setIsStarting(false);
-    }
-  }, [onRecordingStart, isStarting]);
 
   const stopRecordingAction = useCallback(async () => {
     try {
@@ -301,10 +220,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
   const handleStopRecording = useCallback(async () => {
     if (!isRecording || isStarting || isStopping) return;
+    retireDeviceSwitches();
     onStopInitiated?.();
     setIsStopping(true);
     await stopRecordingAction();
-  }, [isRecording, isStarting, isStopping, stopRecordingAction, onStopInitiated]);
+  }, [isRecording, isStarting, isStopping, stopRecordingAction, onStopInitiated, retireDeviceSwitches]);
 
   // Stop pressed elsewhere in the app (recording pill, command bar, meeting
   // automation) routes here and leaves a request, so the normal stop and save
@@ -388,7 +308,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     );
   }, [recordingState.recordingDuration]);
 
-  // Transcription failures end the recording; useModalState shows the message.
+  // useModalState presents structured errors. Native model validation sends
+  // a toast-only error before rejecting Start; only the worker's terminal
+  // error should enter Stop, even if the toast arrives during a later retry.
   useEffect(() => {
     let disposed = false;
     const unsubscribes: Array<() => void> = [];
@@ -404,10 +326,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       onRecordingStop(false);
       onTranscriptionError?.(message);
     }));
-    track(listen<{ error?: string; userMessage?: string } | string>('transcription-error', (event) => {
+    track(listen<{ error?: string; userMessage?: string; actionable?: boolean } | string>('transcription-error', (event) => {
       const payload = event.payload;
       const message = typeof payload === 'object' && payload ? payload.userMessage || payload.error || '' : String(payload);
       Analytics.trackTranscriptionError(message);
+      if (typeof payload === 'object' && payload?.actionable === false) return;
       setIsProcessing(false);
       onRecordingStop(false);
     }));
@@ -424,10 +347,32 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   return (
     <div
       className={cn(
-        'pointer-events-auto flex items-center rounded-[26px] border border-af-border-strong bg-af-elevated/95 px-4 py-3 text-af-text shadow-2xl backdrop-blur-xl',
+        'pointer-events-auto relative flex items-center rounded-[26px] border border-af-border-strong bg-af-elevated/95 px-4 py-3 text-af-text shadow-2xl backdrop-blur-xl',
         isRecording || isProcessing ? 'w-full min-w-0 gap-3' : 'w-max gap-4',
       )}
     >
+      {outputSwitch && (outputLost || outputSwitch.restoring || outputSwitch.status === 'pending') && (
+        <div
+          role={outputLost ? 'alert' : 'status'}
+          className={cn(
+            'absolute inset-x-0 bottom-full mb-2 flex items-center gap-3 rounded-2xl border border-af-border bg-af-elevated px-4 py-2 text-xs shadow-md',
+            outputLost ? 'text-af-warning' : 'text-af-text-2',
+          )}
+        >
+          <span className="min-w-0 flex-1 break-words">
+            {outputLost
+              ? `System audio is off. Could not ${outputSwitch.restoring ? 'restore' : 'start'} ${outputSwitch.device_name}. Choose a device in Output settings.`
+              : outputSwitch.status === 'confirmed'
+                ? `Could not switch system audio. Restored ${outputSwitch.device_name}.`
+                : `${outputSwitch.restoring ? 'Could not switch. Restoring' : 'Switching system audio to'} ${outputSwitch.device_name}. Waiting for playback to confirm capture.`}
+          </span>
+          {outputLost && switchedOutput && !onlyChosenApps && (
+            <button type="button" className="shrink-0 font-semibold underline" onClick={() => chooseSystem(switchedOutput)}>
+              Retry
+            </button>
+          )}
+        </div>
+      )}
       <div className={cn('flex min-w-0 items-center gap-4', isRecording || isProcessing ? 'w-full' : 'w-max')}>
         <div className="flex shrink-0 items-center pl-0.5">
           <Hint label={isRecording ? 'Stop recording' : 'Start recording'}>
@@ -440,11 +385,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                   return;
                 }
                 Analytics.trackButtonClick('start_recording', 'recording_controls');
-                void handleStartRecording();
+                void onRecordingStart();
               }}
               disabled={
                 busy ||
-                (!isRecording && isRecordingDisabled) ||
+                (!isRecording && !recordingState.canStart) ||
                 (isRecording && (isStopping || isPausing || isResuming))
               }
               aria-label={isRecording ? 'Stop recording' : 'Start recording'}
@@ -546,11 +491,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
             onGainLive={(value) => scheduleGain('mic', value, false)}
             onGainCommit={(value) => scheduleGain('mic', value, true)}
             live={isRecording}
-            muted={isRecording ? isMicrophoneMuted : idleMicMuted}
+            muted={isRecording ? isMicrophoneMuted : idleMutes.microphone}
             meterActive={isRecording && !isPaused && !isMicrophoneMuted}
             onMute={() => {
               if (isRecording) void handleMicrophoneMute();
-              else setIdleMicMuted((current) => !current);
+              else onToggleIdleMute('microphone');
             }}
           />
           <RecordingVoiceLane
@@ -560,7 +505,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
               if (next) void loadAudioDevices();
               setOpenLane(next ? 'output' : null);
             }}
-            savedValue={isMacOS ? null : activeDevices?.systemDevice ?? null}
+            savedValue={isMacOS ? null : switchedOutput ?? activeDevices?.systemDevice ?? null}
             options={isMacOS ? [] : outputDevices}
             onSelect={chooseSystem}
             disabled={isStarting}
@@ -571,11 +516,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
             source={appAudioSupported ? <AppAudioSource choice={appAudio} variant="compact" live={isRecording} /> : undefined}
             hideDevice={onlyChosenApps}
             live={isRecording}
-            muted={isRecording ? isSystemAudioMuted : idleSystemMuted}
-            meterActive={isRecording && !isPaused && !isSystemAudioMuted}
+            muted={isRecording ? isSystemAudioMuted : idleMutes.system}
+            meterActive={isRecording && !outputLost && !isPaused && !isSystemAudioMuted}
             onMute={() => {
               if (isRecording) void handleSystemAudioMute();
-              else setIdleSystemMuted((current) => !current);
+              else onToggleIdleMute('system');
             }}
           />
         </div>

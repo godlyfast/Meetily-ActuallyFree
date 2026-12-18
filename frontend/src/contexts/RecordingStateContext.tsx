@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { recordingService } from '@/services/recordingService';
+import { recordingService, type InitialMutes } from '@/services/recordingService';
 
 /**
  * Recording state synchronized with backend
@@ -38,9 +38,19 @@ interface RecordingState {
   statusMessage?: string;  // Optional message for current status
 }
 
+interface StartAttempt {
+  isCurrent: () => boolean;
+  release: () => void;
+  /** Installed just before dispatch, when leaving the page can no longer cancel Start. */
+  onStarted?: () => void;
+  confirmStarted: (mutes: InitialMutes) => void;
+}
+
 interface RecordingStateContextType extends RecordingState {
-  // NEW: Setters for status management
   setStatus: (status: RecordingStatus, message?: string) => void;
+  canStart: boolean;
+  claimStart: () => StartAttempt | null;
+  cancelPreflight: () => void;
 
   // Computed helpers (derived from status)
   isStopping: boolean;
@@ -72,6 +82,11 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   });
 
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  // A mount read or poll can resolve after a newer lifecycle or source event.
+  const eventRevision = useRef(0);
+  const canStart = !state.isRecording && !state.isPaused &&
+    (state.status === RecordingStatus.IDLE || state.status === RecordingStatus.ERROR);
+  const startOwner = useRef<StartAttempt | null>(null);
 
   // NEW: Status setter with logging
   const setStatus = useCallback((status: RecordingStatus, message?: string) => {
@@ -88,12 +103,22 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
    * Sync recording state with backend
    * Called on mount (fixes refresh desync) and periodically while recording
    */
-  const syncWithBackend = async () => {
+  const syncWithBackend = useCallback(async (onRecovery?: () => void) => {
     try {
+      const revision = eventRevision.current;
       const backendState = await recordingService.getRecordingState();
+      if (revision !== eventRevision.current) return;
 
+      // Reloading a window doesn't stop native capture. A mount read can
+      // discover that session while the page is still preparing a new one.
+      const recovered = onRecovery && backendState.is_recording && !startOwner.current?.onStarted;
+      if (recovered) {
+        startOwner.current = null;
+        onRecovery();
+      }
       setState(prev => ({
         ...prev,
+        ...(recovered && { status: RecordingStatus.RECORDING, statusMessage: undefined }),
         isRecording: backendState.is_recording,
         isPaused: backendState.is_paused,
         isMicrophoneMuted: backendState.is_microphone_muted,
@@ -108,30 +133,73 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       console.error('[RecordingStateContext] Failed to sync with backend:', error);
       // Don't update state on error - keep current state
     }
-  };
+  }, []);
 
   /**
    * Start polling backend state (called when recording starts)
    */
-  const startPolling = () => {
-    if (pollingIntervalRef.current) {
-      clearInterval(pollingIntervalRef.current);
-    }
-
+  const startPolling = useCallback(() => {
     console.log('[RecordingStateContext] Starting state polling (500ms interval)');
-    pollingIntervalRef.current = setInterval(syncWithBackend, 500);
-  };
+    pollingIntervalRef.current = setInterval(() => void syncWithBackend(), 500);
+  }, [syncWithBackend]);
 
   /**
    * Stop polling backend state (called when recording stops)
    */
   const stopPolling = () => {
-    if (pollingIntervalRef.current) {
+    if (pollingIntervalRef.current !== null) {
       console.log('[RecordingStateContext] Stopping state polling');
       clearInterval(pollingIntervalRef.current);
       pollingIntervalRef.current = null;
     }
   };
+
+  // Native Start also awaits a notification. Commit the live session on the
+  // event, or on command success if Rust could not deliver that event.
+  const recordingStarted = useCallback((mutes: InitialMutes) => {
+    // Each live session owns one poll until Stop. A second acknowledgement
+    // (e.g. the event following the command reply) carries *initial* mutes.
+    if (pollingIntervalRef.current !== null) return;
+    const owner = startOwner.current;
+    startOwner.current = null;
+    eventRevision.current++;
+    try {
+      sessionStorage.setItem('recording_started_at', String(Date.now()));
+    } catch { /* duration is also available from the native state */ }
+    setState(prev => ({
+      ...prev,
+      isRecording: true,
+      isPaused: false,
+      isMicrophoneMuted: mutes.microphone,
+      isSystemAudioMuted: mutes.system,
+      isActive: true,
+      status: RecordingStatus.RECORDING,
+      statusMessage: undefined,
+    }));
+    startPolling();
+    owner?.onStarted?.();
+  }, [startPolling]);
+
+  // A click and a launch event can both arrive before React renders STARTING.
+  // Only that attempt can confirm or release its claim, even across a Stop
+  // and retry while the first native command reply is still outstanding.
+  const claimStart = useCallback(() => {
+    if (!canStart || startOwner.current) return null;
+    const attempt: StartAttempt = {
+      isCurrent: () => startOwner.current === attempt,
+      release: () => { if (attempt.isCurrent()) startOwner.current = null; },
+      confirmStarted: mutes => { if (attempt.isCurrent()) recordingStarted(mutes); },
+    };
+    startOwner.current = attempt;
+    return attempt;
+  }, [canStart, recordingStarted]);
+
+  const cancelPreflight = useCallback(() => {
+    const attempt = startOwner.current;
+    if (!attempt || attempt.onStarted) return;
+    attempt.release();
+    setState(prev => ({ ...prev, status: RecordingStatus.IDLE, statusMessage: undefined }));
+  }, []);
 
   /**
    * Set up event listeners for backend state changes
@@ -143,23 +211,16 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     const setupListeners = async () => {
       try {
         // Recording started
-        const unlistenStarted = await recordingService.onRecordingStarted(() => {
-          console.log('[RecordingStateContext] Recording started event');
-          setState(prev => ({
-            ...prev,
-            isRecording: true,
-            isPaused: false,
-            isMicrophoneMuted: false,
-            isSystemAudioMuted: false,
-            isActive: true,
-            status: RecordingStatus.RECORDING,  // NEW: Set status to RECORDING
-          }));
-          startPolling();
-        });
+        const unlistenStarted = await recordingService.onRecordingStarted(payload => recordingStarted({
+          microphone: payload.is_microphone_muted,
+          system: payload.is_system_audio_muted,
+        }));
         unsubscribers.push(unlistenStarted);
 
         // Recording stopped
         const unlistenStopped = await recordingService.onRecordingStopped((payload) => {
+          eventRevision.current++;
+          startOwner.current = null;
           console.log('[RecordingStateContext] Recording stopped event:', payload);
           setState(prev => {
             // Set status to STOPPING if not already in stop flow
@@ -191,6 +252,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
         // Recording paused
         const unlistenPaused = await recordingService.onRecordingPaused(() => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] Recording paused event');
           setState(prev => ({
             ...prev,
@@ -202,6 +264,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
         // Recording resumed
         const unlistenResumed = await recordingService.onRecordingResumed(() => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] Recording resumed event');
           setState(prev => ({
             ...prev,
@@ -212,6 +275,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         unsubscribers.push(unlistenResumed);
 
         const unlistenMicrophoneMute = await recordingService.onMicrophoneMuteChanged(({ muted }) => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] Microphone mute changed:', muted);
           setState(prev => ({
             ...prev,
@@ -221,6 +285,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         unsubscribers.push(unlistenMicrophoneMute);
 
         const unlistenSystemAudioMute = await recordingService.onSystemAudioMuteChanged(({ muted }) => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] System audio mute changed:', muted);
           setState(prev => ({
             ...prev,
@@ -239,10 +304,12 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
     return () => {
       console.log('[RecordingStateContext] Cleaning up event listeners');
+      eventRevision.current++;
+      startOwner.current = null;
       unsubscribers.forEach(unsub => unsub());
       stopPolling();
     };
-  }, []);
+  }, [recordingStarted]);
 
   /**
    * Initial sync on mount - CRITICAL for fixing refresh desync bug
@@ -250,17 +317,20 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
    */
   useEffect(() => {
     console.log('[RecordingStateContext] Initial mount - syncing with backend');
-    syncWithBackend();
-  }, []);
+    void syncWithBackend(startPolling);
+  }, [syncWithBackend, startPolling]);
 
   // NEW: Computed helpers from status
   const contextValue = useMemo(() => ({
     ...state,
     setStatus,
+    canStart,
+    claimStart,
+    cancelPreflight,
     isStopping: state.status === RecordingStatus.STOPPING,
     isProcessing: state.status === RecordingStatus.PROCESSING_TRANSCRIPTS,
     isSaving: state.status === RecordingStatus.SAVING,
-  }), [state, setStatus]);
+  }), [state, setStatus, canStart, claimStart, cancelPreflight]);
 
   return (
     <RecordingStateContext.Provider value={contextValue}>

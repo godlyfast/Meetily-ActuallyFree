@@ -3,22 +3,31 @@ use tokio::sync::mpsc;
 use anyhow::Result;
 use log::{debug, error, info, warn};
 
-use super::devices::{AudioDevice, list_audio_devices};
+use super::devices::{AudioDevice, DeviceType, list_audio_devices};
 
 #[cfg(target_os = "macos")]
 use super::devices::get_safe_recording_devices_macos;
 
 #[cfg(not(target_os = "macos"))]
 use super::devices::{default_input_device, default_output_device};
-use super::recording_state::{RecordingState, AudioChunk, DeviceType as RecordingDeviceType};
+use super::recording_state::{InitialMutes, RecordingState, AudioChunk, DeviceType as RecordingDeviceType};
 use super::pipeline::AudioPipelineManager;
-use super::stream::AudioStreamManager;
+use super::stream::{AudioStreamManager, OutputStatus, OutputSwitch};
 use super::recording_saver::RecordingSaver;
 use super::device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
 
 /// Stream manager type enumeration
 pub enum StreamManagerType {
     Standard(AudioStreamManager),
+}
+
+/// Keep the boolean reply for immediate switches and absent devices. A Windows
+/// output change also describes which open (selection or rollback) survived.
+#[derive(Debug, serde::Serialize)]
+#[serde(untagged)]
+pub enum ReconnectResult {
+    Immediate(bool),
+    Output(OutputSwitch),
 }
 
 /// Simplified recording manager that coordinates all audio components
@@ -31,6 +40,8 @@ pub struct RecordingManager {
     device_event_receiver: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
     per_app_enabled: bool,
     per_app_targets: Vec<crate::audio::recording_preferences::PerAppTarget>,
+    last_mic_request: u64,
+    last_output_request: u64,
 }
 
 // SAFETY: RecordingManager contains types that we've marked as Send
@@ -53,6 +64,8 @@ impl RecordingManager {
             device_event_receiver: Some(device_event_receiver),
             per_app_enabled: false,
             per_app_targets: Vec::new(),
+            last_mic_request: 0,
+            last_output_request: 0,
         }
     }
 
@@ -71,15 +84,32 @@ impl RecordingManager {
         auto_save: bool,
         level_sender: Option<mpsc::UnboundedSender<super::pipeline::AudioLevels>>,
     ) -> Result<mpsc::UnboundedReceiver<AudioChunk>> {
+        self.start_recording_with_mutes(
+            microphone_device, system_device, auto_save, level_sender, InitialMutes::default(),
+        ).await
+    }
+
+    pub async fn start_recording_with_mutes(
+        &mut self,
+        microphone_device: Option<Arc<AudioDevice>>,
+        system_device: Option<Arc<AudioDevice>>,
+        auto_save: bool,
+        level_sender: Option<mpsc::UnboundedSender<super::pipeline::AudioLevels>>,
+        initial_mutes: InitialMutes,
+    ) -> Result<mpsc::UnboundedReceiver<AudioChunk>> {
         info!("Starting recording manager (auto_save: {})", auto_save);
         anyhow::ensure!(!self.per_app_enabled || !self.per_app_targets.is_empty(),
             "Choose at least one application to record, or explicitly select all computer audio.");
+        anyhow::ensure!(
+            !self.per_app_enabled || self.per_app_targets.iter().all(|t| !t.executable.trim().is_empty()),
+            "A chosen application has no executable. Choose the application again before starting."
+        );
 
         // Set up transcription channel
         let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel::<AudioChunk>();
 
         // Start recording state first
-        self.state.start_recording()?;
+        self.state.start_recording_with_mutes(initial_mutes)?;
 
         // Get device information for adaptive mixing
         // The pipeline uses device kind (Bluetooth vs Wired) to apply adaptive buffering:
@@ -543,76 +573,89 @@ impl RecordingManager {
         }
     }
 
-    /// Attempt to reconnect a disconnected device
-    /// Returns true if reconnection successful
-    pub async fn attempt_device_reconnect(&mut self, device_name: &str, device_type: DeviceMonitorType) -> Result<bool> {
-        info!("🔄 Attempting to reconnect device: {} ({:?})", device_name, device_type);
+    fn reconnect_device(
+        devices: Vec<AudioDevice>,
+        name: &str,
+        kind: DeviceMonitorType,
+    ) -> Option<AudioDevice> {
+        let role = match kind {
+            DeviceMonitorType::Microphone => DeviceType::Input,
+            DeviceMonitorType::SystemAudio => DeviceType::Output,
+        };
+        // A headset can expose its input and loopback under the same name.
+        devices.into_iter().find(|d| d.device_type == role && d.name == name)
+    }
 
+    pub(super) fn output_switch(&self) -> Option<OutputSwitch> {
+        self.stream_manager.output_switch()
+    }
+
+    pub(super) fn retire_streams(&mut self) {
+        self.stream_manager.retire_streams();
+    }
+
+    pub(super) fn last_device_request(&self) -> u64 {
+        self.last_mic_request.max(self.last_output_request)
+    }
+
+    /// IPC jobs may acquire the manager out of order. A later choice in one
+    /// lane must neither resurrect an older request nor cancel the other lane.
+    pub async fn attempt_device_reconnect(
+        &mut self, device_name: &str, device_type: DeviceMonitorType, request_id: u64,
+    ) -> Result<ReconnectResult> {
+        info!("🔄 Attempting to reconnect device: {} ({:?})", device_name, device_type);
+        anyhow::ensure!(self.is_recording() && !super::recording_commands::is_stopping(), "Recording not active");
+        let last = match device_type {
+            DeviceMonitorType::Microphone => &mut self.last_mic_request,
+            DeviceMonitorType::SystemAudio => &mut self.last_output_request,
+        };
+        anyhow::ensure!(request_id > *last, "Superseded device request");
+        *last = request_id;
+        let devices = list_audio_devices().await?;
+        anyhow::ensure!(!super::recording_commands::is_stopping(), "Recording ended during device discovery");
+
+        // Linux replaces its PipeWire/Pulse source in place; "default" follows the
+        // current system default (devices::platform::linux::resolve_selection).
         #[cfg(target_os = "linux")]
         {
             let role = if device_type == DeviceMonitorType::Microphone {
                 super::devices::DeviceType::Input
             } else { super::devices::DeviceType::Output };
-            let available = list_audio_devices().await?;
             let selected = super::devices::platform::linux::resolve_selection(
-                Some(device_name), role, &available,
+                Some(device_name), role, &devices,
             )?.ok_or_else(|| anyhow::anyhow!("No default audio device is available"))?;
             let capture_role = if device_type == DeviceMonitorType::Microphone {
                 RecordingDeviceType::Microphone
             } else { RecordingDeviceType::System };
-            return self.stream_manager.replace_linux_source(Arc::new(selected), capture_role).await;
+            let switched = self.stream_manager.replace_linux_source(Arc::new(selected), capture_role).await?;
+            anyhow::ensure!(self.is_recording(), "Recording ended during device switch");
+            return Ok(ReconnectResult::Immediate(switched));
         }
 
         #[cfg(not(target_os = "linux"))]
         {
-        // List current devices
-        let available_devices = list_audio_devices().await?;
-
-        // Find the device by name
-        let device = available_devices.iter()
-            .find(|d| d.name == device_name)
-            .cloned();
-
-        if let Some(device) = device {
-            info!("✅ Device '{}' found, recreating stream...", device_name);
-
-            // Determine which device to reconnect based on type
-            let device_arc: Arc<AudioDevice> = Arc::new(device);
-            match device_type {
-                DeviceMonitorType::Microphone => {
-                    // Stop existing mic stream and start new one
-                    // We need to keep system audio running if it exists
-                    let system_device = self.state.get_system_device();
-
-                    // Restart streams with new microphone
-                    self.stream_manager.stop_streams()?;
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-                    self.stream_manager.start_streams(Some(device_arc.clone()), system_device, None).await?;
-                    self.state.set_microphone_device(device_arc);
-
-                    info!("✅ Microphone reconnected successfully");
-                    Ok(true)
-                }
-                DeviceMonitorType::SystemAudio => {
-                    // Stop existing system audio stream and start new one
-                    let microphone_device = self.state.get_microphone_device();
-
-                    // Restart streams with new system audio
-                    self.stream_manager.stop_streams()?;
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-                    self.stream_manager.start_streams(microphone_device, Some(device_arc.clone()), None).await?;
-                    self.state.set_system_device(device_arc);
-
-                    info!("✅ System audio reconnected successfully");
-                    Ok(true)
-                }
-            }
-        } else {
+        let Some(device) = Self::reconnect_device(devices, device_name, device_type) else {
             warn!("❌ Device '{}' not yet available", device_name);
-            Ok(false)
+            return Ok(ReconnectResult::Immediate(false));
+        };
+
+        let output = device.device_type == DeviceType::Output;
+        let result = self.stream_manager.replace_endpoint(Arc::new(device), request_id).await;
+        anyhow::ensure!(!super::recording_commands::is_stopping(), "Recording ended during device switch");
+        if cfg!(windows) && output {
+            let Some(change) = self.output_switch().filter(|change| change.attempt_id == request_id) else {
+                result?;
+                anyhow::bail!("Output ended during device switch");
+            };
+            if let Err(error) = result {
+                warn!("Output switch failed: {error}");
+            }
+            self.state.notify_output_changed();
+            return Ok(ReconnectResult::Output(change));
         }
+        result?;
+        anyhow::ensure!(self.is_recording(), "Recording ended during device switch");
+        Ok(ReconnectResult::Immediate(true))
         }
     }
 
@@ -637,25 +680,19 @@ impl RecordingManager {
     }
 
     /// Handle a device reconnect event
-    pub async fn handle_device_reconnect(&mut self, device_name: String, device_type: DeviceMonitorType) -> Result<()> {
+    pub async fn handle_device_reconnect(
+        &mut self, device_name: String, device_type: DeviceMonitorType,
+    ) -> Result<ReconnectResult> {
         info!("📱 Device reconnected: {} ({:?})", device_name, device_type);
 
-        // Attempt to reconnect the device
-        match self.attempt_device_reconnect(&device_name, device_type).await {
-            Ok(true) => {
-                info!("✅ Successfully reconnected device: {}", device_name);
-                self.state.stop_reconnecting();
-                Ok(())
-            }
-            Ok(false) => {
-                warn!("Device reconnect attempt failed (device not yet available)");
-                Err(anyhow::anyhow!("Device not available"))
-            }
-            Err(e) => {
-                error!("Device reconnect failed: {}", e);
-                Err(e)
-            }
+        let request_id = self.last_device_request() + 1;
+        let result = self.attempt_device_reconnect(&device_name, device_type, request_id).await?;
+        match &result {
+            ReconnectResult::Immediate(false) => anyhow::bail!("Device not available"),
+            ReconnectResult::Output(change) if change.restoring || change.status != OutputStatus::Confirmed => {}
+            _ => self.state.stop_reconnecting(),
         }
+        Ok(result)
     }
 
     /// Check if currently attempting to reconnect
@@ -679,6 +716,24 @@ impl Default for RecordingManager {
 mod target_scope_tests {
     use super::*;
 
+    #[test]
+    fn live_reconnect_requires_the_requested_role_and_name() {
+        let mic = AudioDevice::new("Headset".into(), DeviceType::Input);
+        let output = AudioDevice::new("Headset".into(), DeviceType::Output);
+        let other = AudioDevice::new("Desk mic".into(), DeviceType::Input);
+        let find = RecordingManager::reconnect_device;
+        assert_eq!(
+            find(vec![output.clone(), mic.clone()], "Headset", DeviceMonitorType::Microphone),
+            Some(mic.clone())
+        );
+        assert_eq!(
+            find(vec![mic.clone(), output.clone()], "Headset", DeviceMonitorType::SystemAudio),
+            Some(output.clone())
+        );
+        assert!(find(vec![output, other], "Headset", DeviceMonitorType::Microphone).is_none());
+        assert!(find(vec![mic], "Headset", DeviceMonitorType::SystemAudio).is_none());
+    }
+
     #[tokio::test]
     async fn empty_chosen_apps_cannot_start_global_capture() {
         let folder = tempfile::tempdir().unwrap();
@@ -688,6 +743,21 @@ mod target_scope_tests {
         let err = manager.start_recording(None, None, true, None).await.unwrap_err();
         assert!(err.to_string().contains("Choose at least one application"));
         assert!(!manager.state.is_recording());
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn blank_chosen_app_fails_before_storage_or_capture() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut manager = RecordingManager::new();
+        manager.set_recordings_folder(folder.path().to_path_buf());
+        manager.set_per_app_config(true, vec![crate::audio::recording_preferences::PerAppTarget {
+            id: "fixture".into(), name: "Fixture".into(), executable: " ".into(), icon: None,
+        }]);
+        let mutes = InitialMutes { microphone: true, system: false };
+        let err = manager.start_recording_with_mutes(None, None, true, None, mutes).await.unwrap_err();
+        assert!(err.to_string().contains("no executable"));
+        assert!(!manager.state.is_recording() && !manager.state.is_microphone_muted());
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 }

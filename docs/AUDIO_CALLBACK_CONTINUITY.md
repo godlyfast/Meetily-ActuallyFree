@@ -1,5 +1,7 @@
 # Recording callback continuity — issue #40
 
+For the first block of a new session, see [Capture startup](CAPTURE_STARTUP.md).
+
 ## Windows/shared-mixer follow-up — issue #42 (2026-10-01)
 
 Fernando also reported v0.2.18 Windows 11 microphone gaps: exact digital silence
@@ -300,3 +302,202 @@ person-speaker links, model hashes, and preference values were preserved. This
 is local installation/startup qualification, not a new microphone capture test.
 The reporter's devices remain untested here. v0.2.18 is prepared as a draft;
 publication is separate from this verified local installation.
+
+## Output mute before asynchronous capture queues
+
+The startup and live controls set the same `RecordingState` flag (see
+[Capture startup](CAPTURE_STARTUP.md)). Checking only when a queue drains is
+too late: unmuting can expose earlier packets. Use silence of the same length
+at capture and keep `AudioCapture`'s current-mute checks on delivery.
+
+On macOS both the global and selected-app recording taps pass the session to
+`CoreAudioCapture::stream_with_state` before device start. `capture/tap_queue.rs`
+checks output mute once per IO packet and pushes zeros directly into the same
+131,072-sample mono ring. This also protects partial 1,024-sample batches in
+`stream.rs`. The independent permission probe uses `stream()` without a session.
+
+In a synthetic replay of the `b32023b` queue and batch code, a 384-sample muted
+packet followed by 640 audible samples exposed **384/384** muted samples at
+48 kHz after unmute. Native filter `queued_system_mute` checks the actual ring
+with startup and live mutes, a partially consumed packet, audible suffixes,
+pressure and the probe path.
+
+On Windows `capture/per_app.rs::read_loopback_packet` checks mute on each
+successful WASAPI packet read, before conversion. Muted and driver-silent
+packets leave the same reusable interleaved buffer filled with zeros. A single
+running target feeds `AudioCapture` directly. With multiple targets the zeros
+enter the existing per-app queues before the 10 ms mixer tick. The new mute
+check adds one atomic read per packet, no extra queue, lock or worker.
+
+In the same pre-fix replay, two startup-muted stereo packets (0.125 and 0.5)
+drained after unmute yielded **480/480** nonzero mono frames at 0.625. On
+Windows `queued_system_mute` also exercises packet preparation, both queues,
+mixing and `AudioCapture`: 480 silent startup frames, 137 audible frames then
+343 silent ones, different mute decisions across apps in one tick, and a
+mute arriving after capture.
+
+These synthetic tests ran in an isolated Windows Rust harness. A focused
+`aarch64-apple-darwin` type check included the recording tap and stream creation
+with the pinned cidre Rust bindings. This does not qualify Apple linking or
+physical capture. Mute is sampled per callback, not retroactively from timestamps
+for audio still buffered in the OS. Pause and queue-overflow policy are separate.
+
+## Non-CPAL producers during Stop
+
+The Stop claim also precedes the normal shutdown of the Windows process
+loopback and macOS recording taps. In `capture/per_app.rs` the process reader
+checks before each `GetBuffer`, including after the event wait. An acquired
+packet finishes normally. The separate mixer keeps its existing stop flag:
+it can consume queued packets, including actual silence, without generating
+empty ticks during slow teardown. Setting that flag at the initial claim
+would stop the mixer before its readers.
+
+In `capture/tap_queue.rs` a recording tap reports end of input on the first
+packet after Stop. A permission probe stays independent. `capture/core_audio.rs`
+uses its existing wake path; the poller empties the ring before EOF and the
+task in `stream.rs` delivers its partial batch without a fatal disconnect.
+The callback does not wait for a drain. This adds no shutdown wait: a stalled
+tap, the existing task abort or final mixer teardown can still cut short a
+backlog that has not reached `AudioCapture`.
+
+In controlled replays, Stop during the Windows event wait or between two
+packet reads admitted 1,440 late stereo frames before the guards, zero after;
+the 480 accepted frames remained. The host-simulated Apple callback and
+poller kept all 384 accepted samples and rejected all 640 late ones, including
+when the reader needed waking. Native filter `queued_system_mute` covers the
+ring, partial batch, probe and mixer. These checks use synthetic packets,
+not physical devices or Apple native bindings.
+
+## Live device switches and reconnects
+
+`RecordingManager::attempt_device_reconnect` matches both endpoint name and
+input/output role. `AudioStreamManager::replace_endpoint` replaces only that
+lane. A microphone switch keeps the original chosen-app tap and resolved PIDs;
+an output switch cannot turn that tap into all-computer audio.
+
+`useLiveDeviceSwitch` sends one mic request at a time and retains only the
+newest waiting mic choice. In the rapid A → B → C picker replay, a missing C
+or rollback to B previously left the UI and preference on A. Now B's success
+updates both before C is attempted; Stop retires the queued choice. The
+output lane can still issue a request while the mic reply is outstanding.
+
+In `stream.rs` a live error and retirement compete for the same stream. Stop
+claims `IS_STOPPING` **before** waiting for the manager mutex. Reconnect can
+still hold that mutex during discovery, teardown or open. It rechecks the
+claim at each boundary, including CPAL build/play, rollback and publication.
+An in-flight native call can finish; a handle returned after cancellation
+goes through bounded cleanup. New CPAL packets and disconnects cannot enter
+the pipeline after observing the claim. `RecordingState` stays live until
+the Stop owner drains accepted worker blocks and resampler tails.
+
+An isolated command replay held discovery, old teardown, configuration, build
+or play across Stop on both the replacement and rollback paths. At `27f5288`
+the command returned an error but still installed an endpoint in nine such
+interleavings. Now no later open, play or installation follows the claim.
+A tenth replay delivered a mic disconnect after Stop claimed discovery:
+the mic tail at pipeline input went from **0/960** to **960/960** frames.
+`live_reconnect_tests::stop_claim_` exercises cancellation while recording
+state is still active, including both lanes and failed rollback.
+
+A disconnect during CPAL open fails that attempt; a listener retained after
+failure or replacement cannot stop a later stream. If the old endpoint cannot
+shut down, or neither the new nor the previous microphone opens, the manager
+drains the other lane through normal Stop before `report_error` closes
+pipeline input and schedules final save.
+Existing worker and Windows native timeouts still apply; a timeout can cost
+queued audio.
+
+The `live_reconnect` regressions ran with synthetic endpoints in an isolated
+Windows Rust harness. Before the lifecycle fix, a retired microphone disconnect
+stopped its replacement and a failed switch lost the final 20 ms on the other
+lane. The replay now delivers all 960 resampled frames before the fatal callback.
+It also checks active errors, rollback, retry rejection and cleanup failures.
+Physical switching, device-driver timing and saved-file playback remain untested.
+
+On Windows, CPAL 0.15.3 `play()` queues a command; the WASAPI thread calls
+`IAudioClient::Start` later. A replacement microphone (including rollback)
+stays in the opening state until its first nonempty packet, even if every
+sample is zero. The callback signals before pause/mute processing. An error or
+two seconds without confirmation sends the attempt through bounded Stop and
+rollback. The `live_reconnect_tests::wasapi_` cases cover delayed errors, a
+silent microphone, and idle loopback. Before the fix the delayed error published
+the failed mic and lost 960/960 retained frames; the replay now preserves them.
+
+### Windows output switches
+
+A healthy Windows render loopback can deliver **no** packets until playback.
+CPAL exposes no positive `Start` acknowledgement in that case. In a synthetic
+replay at `ba2d0ce`, the named output picker got `true` before the WASAPI error.
+Both a delayed Start failure and a rejected switch followed by a delayed
+rollback failure closed the pipeline and lost **960/960** buffered microphone
+frames. Quiet success delivered all 960, despite the identical initial reply.
+
+`RecordingControls` → `RecordingVoiceLane` → `AudioDeviceCard` radios invoke
+`attempt_device_reconnect` even while paused. `useLiveDeviceSwitch` lives in
+`ConfigProvider` across page navigation. It subscribes before reading
+`get_reconnection_status` for the session ID, last request number and current
+output attempt. The command takes `deviceName`, `deviceType`, `sessionId` and
+`requestId`. The manager rejects superseded requests per lane. A missing
+endpoint still returns `false` without changing streams. Microphones and
+non-Windows endpoints still return `true` on success. A Windows output attempt
+returns `{session_id, attempt_id, device_name, restoring, status}`:
+
+- `pending`: the old producer has drained and the new one is installed but has
+  not produced a nonempty packet. The mixer reserves the lane. No timer, command
+  or manager lock waits for audio. A quiet rollback is also pending.
+- `confirmed`: the first nonempty packet, including all zeros, arrived before
+  pause/mute processing. Only a confirmed new choice updates the next recording's
+  preference. A confirmed rollback identifies the previous output instead.
+  A subsequent live stream error retains its terminal behavior.
+- `failed`: a pre-confirmation error disables the mixer lane while keeping the
+  microphone and pipeline open. The failed endpoint remains owned for bounded
+  cleanup on Retry or Stop, never as an implicit rollback target. If neither
+  open succeeds synchronously, a surviving microphone continues likewise.
+  Losing the last source is terminal. Chosen-app capture cannot switch to an
+  output, and a delayed failure never initiates another capture.
+
+The callback changes its own atomic phase and uses a capacity-one wakeup. A
+session forwarder reads the current attempt, updates the Windows route monitor
+only for confirmed outputs and emits `recording-output-changed` to the main
+window. Failure shows a toast and a persistent Retry action on the recorder.
+Compact mode hides that window. Output loss and route warnings send
+`notificationType: 'RecordingWarning'` through `show_simple_notification`,
+with the existing consent, permission and Do Not Disturb checks. The warning
+describes only the lost output: the mic may be muted or paused.
+
+Windows binds the click behavior when building each toast. A warning has no
+Start button; clicking it only focuses the main window, even after Stop.
+Only `MeetingDetected` can emit `start-recording-from-notification` on a
+button or body click. `notifications::native_windows::tests` checks both
+intents. A synthetic replay through the native callback and `layout.tsx`
+previously launched twice for a stale warning (body and `start_recording`);
+now neither launches, while both still work for meeting detection. This
+exercises dispatch with a fake WinRT surface, not OS notification delivery.
+
+Retirement gates both streams before Stop drains workers. Native ownership
+checks and the picker reject stale callbacks, notifications and replies.
+
+On main-window reload the provider reconciles the snapshot with the newest
+buffered event **before** applying a terminal result. A matching Stop invalidates
+both. One `sessionStorage` receipt (session and attempt numbers only) prevents
+repeat warnings or writes across reloads without hiding Retry. Confirmation
+is acknowledged after the preference write succeeds. Without session storage,
+deduplication is limited to the mounted provider.
+
+`ConfigProvider` alone hydrates devices for `useRecordingStart`. Its initial
+read fills only untouched lanes: an explicit default (`null`) is a choice.
+`RecordingSettings` reads the same record for its own form only. Previously
+a delayed Settings read could pass A to the next Start even after B was
+saved. The picker tests delay reads across recovery, save and navigation,
+then check the Start IPC arguments. A failed write leaves the choice in
+memory for this window; a still-live confirmed output can retry on reload.
+
+The isolated Windows Rust replay now delivers **960/960** mic frames in all
+four cases (replacement or rollback, quiet or delayed failure). Native filter
+`live_reconnect` covers the lifecycle, zero-filled confirmation, synchronous
+failures, retry, loss of the last source and Stop. Run
+`bun test tests/hooks/live-device-switch.test.tsx` separately from `frontend/`
+for the real picker and preference handler with mocked Tauri IPC. These are
+synthetic checks, not driver, speaker playback, or saved-file qualification.
+Initial recording startup still uses its existing open/error policy. Silence
+alone cannot distinguish an idle stream from a driver that never reports back.

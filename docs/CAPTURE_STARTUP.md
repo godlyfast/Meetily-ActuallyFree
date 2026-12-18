@@ -1,0 +1,167 @@
+# Capture startup
+
+## Mute before starting
+
+The recorder's **Mute microphone** and **Mute output** buttons are independent,
+including while idle. They silence samples, not endpoint access: the normal
+device requirements and selected application scope still apply. Both can be
+muted. The choices belong to this recorder page, survive a failed attempt for
+retry and are consumed on a successful start. A new page or session starts
+unmuted. Live changes continue to use the two native mute commands.
+
+`useRecordingStart` owns the idle choices for manual, tray, notification and
+automated starts. The card locks them while starting. `recordingService` sends
+`initialMutes: { microphone, system }` with the existing device/title request.
+Omitting the object keeps the old unmuted default. Both Rust start paths pass
+it through `RecordingManager` to `RecordingState` before publishing recording
+or opening streams. `recording-started` now includes `is_microphone_muted` and
+`is_system_audio_muted`. `RecordingStateContext` ignores outstanding snapshots
+from before a Start/Stop, pause/resume or source mute event.
+
+The compact bar is a separate WebView. `app/minibar/page.tsx` tracks the
+last mute event per source. Its mount read and 500 ms polls only update a
+lane if no newer event arrived for that lane during the read. In
+`tests/hooks/minibar-state.test.tsx`, an old poll used to turn both Unmute
+clicks into Mute commands. The real component now sends `false` for each and
+still reconciles from the next fresh snapshot using synthetic IPC.
+
+At `5ff89c4` the card applied mutes *after* the started event. A synthetic
+1,024-sample callback per lane before those commands passed 545 nonzero mic
+samples and 1,024 nonzero system samples into the pipeline. Native regression
+`initial_mutes_apply_to_first_source_blocks_and_reset_after_cleanup` checks
+all four combinations, aligned silence, source tags, independent toggles and
+cleanup using `AudioCapture` at 48 kHz. `tests/hooks/recording-start.test.tsx`
+uses the real controls, start hook, service and state context with synthetic
+IPC to exercise the launch routes, delayed reads, startup lock, failure,
+retry and next recording. These checks do not qualify a physical endpoint,
+OS loopback, installed WebView, model inference or real speech.
+
+### Launch ownership and readiness
+
+At `f9006f6`, the native **Start Recording** menu item reloaded `/`, discarding
+idle mutes even on the recorder. The item is now start-only. `tray.rs` focuses
+the main window and emits `request-recording-start`. `TrayRecordingStart`
+listens after setup and notice acknowledgement, then checks for a pending
+click. Both paths use the single-use `take_tray_recording_start` command.
+Native requests expire after 60 seconds. Stop has its own menu action.
+
+`lib/recording-launch.ts` keeps one request in the current main WebView for
+tray, notification, command, group and detected-call starts. On `/` it wakes
+the recorder or waits for it to mount. From another page, the destination
+`/?startRecording=<token>` must match the in-memory request. Neither a URL,
+an event alone nor old session flags (`autoStartRecording` and
+`labsAutoStartPending`) authorize capture. The 60-second frontend window
+includes the tray/detection check, navigation and preflight. An unrelated
+route, a busy transition or **New recording** invalidates pending launches.
+The sidebar's **New recording** and **Record for a group** open the ready
+screen; explicit group Start commands elsewhere still start recording.
+
+The detected call travels with its launch and can be withdrawn by a matching
+`meeting-ended` before native dispatch. Only successful automation records
+the call owner for automatic Stop. A fresh user start clears any previous
+owner. The launch lifetime limits dispatch, not an already running native
+command. Leaving the recorder cancels preparation, not active capture.
+
+The recorder guards concurrent preflights synchronously. Only a native Start
+holding the engine lifecycle lock owns the disabled tray state. The guard
+refreshes the menu on success and every error path; a revision check on the UI
+thread discards obsolete updates. A rejected frontend preflight needs no
+native cleanup. `tray_start_tests` exercises request expiry, deduplication and
+guard cleanup. `recording-start.test.tsx` exercises the shell listener, route
+handoff, model preparation, failure/retry, both mutes and busy-state clicks
+with mocked IPC. These tests do not exercise an installed OS tray.
+
+### Short discard, retries and model errors
+
+At `593d7df` a three-second take returned the global status to idle but left
+the page's own recording flag set. The live view remained up and the next
+manual or tray Start was ignored. `RecordingStateContext` now supplies
+`canStart` to the card and tray and holds the synchronous `claimStart` for
+the page. The page no longer maintains a second flag or its own polling loop.
+The first native acknowledgement (`recording-started`, or command success
+if the event is missing) starts the timer and commits live-session effects
+once. Stop retires that attempt, so a delayed command reply cannot affect a
+retry. An initial read recovering an existing recording also retires any
+preflight. `RecordingPostProcessingProvider` receives the folder together
+with `recording-stop-complete`; `useRecordingStop` consumes that metadata
+before returning to idle on a short discard. Deleting the old folder does
+not hold the next take's Stop guard.
+
+Both native model-validation paths reject Start and emit a toast-only
+`transcription-error` (`actionable: false`). `useModalState` presents it;
+`RecordingControls` skips post-processing for this payload even if it arrives
+after a retry. The transcription worker's terminal error (`actionable: true`)
+is distinct. Fatal capture Stop still uses native completion and the main
+provider for saving.
+
+`tests/hooks/recording-start.test.tsx` mounts the recorder page, controls,
+sidebar, tray listener, state and post-processing providers with simulated
+IPC, router arrivals and time. It covers same-page manual/tray retries,
+overlapping discard cleanup, delayed native checks and replies, expired or
+interrupted launches, model errors across retries and a single save after
+fatal Stop. `tests/lib/meeting-automation.test.ts` and
+`tests/settings/whisper-language.test.tsx` cover launch ownership and cold
+language preparation. These fixtures do not run Next navigation, native
+meeting detection, OS notifications, hardware capture or model inference.
+
+## Saved capture choices
+
+At `5ff89c4`, a synthetic store with `auto_save: false`, chosen-app capture
+enabled and a numeric `executable` decoded to defaults: all computer audio
+and `auto_save: true`. Both Start paths also defaulted after a read error.
+The device parser accepted an output in the microphone slot and vice versa.
+
+`recording_preferences.rs` checks `recording_preferences.json` at first open,
+before registering it with plugin-store 2.4.4. That plugin ignores initial
+read errors and saves registered stores on exit. The checked entries seed
+the plugin's normal cache. A missing file or `{}` still means first use.
+Unreadable files, invalid JSON, malformed preferences and targets without an
+explicit capture mode return errors to both Start and settings callers. No
+repair or reset is attempted for these errors. A running app uses the cached
+store; it does not watch the file for external edits.
+
+Old preferences from before app selection still load. A single legacy target
+migrates as before; an explicitly disabled app filter can retain its choices.
+With the filter enabled, `RecordingManager` rejects empty lists or blank
+executables before starting the pipeline. Both Start paths validate selected
+device names and roles before use. A null choice still selects the default;
+a well-formed but disconnected device retains its existing same-role fallback.
+macOS output continues to follow the current route.
+
+Native filters `capture_preferences_`, `capture_device_tests` and
+`target_scope_tests` cover synthetic files, old formats, role checks and
+rejection before capture. Frontend `tests/hooks/recording-start.test.tsx` and
+`tests/lib/recording-start-errors.test.ts` check that an empty choice reaches
+validation and lane errors offer the correct fix. Native file tests exercise
+the preflight and decoder, not a running Tauri store or its exit handler.
+
+### Changes immediately before Start
+
+At `f9006f6`, selecting **Only chosen apps** and starting while the save was
+delayed still captured the previous all-audio scope in a simulated native
+Start. The same happened on write failure. `lib/recording-preferences.ts`
+now sequences read-modify-write operations across both pickers, the device
+and gain controls, and Settings. `useAppAudio` keeps the latest pending or
+failed choice in this WebView across route changes. `useRecordingStart`
+waits for it before invoking native Start. An unsuccessful choice stays
+visible and blocks further attempts until **Retry save** or a new selection
+succeeds. A full WebView restart loads the last saved settings.
+
+Windows process loopback uses the selected apps, so `resolve_system_device`
+skips the hidden output in that mode only. Both native paths still validate
+the mic and validate the output for all-computer-audio capture. The
+`capture_device_tests` filter includes a synthetic invalid output for both
+modes. `recording-start.test.tsx` exercises delayed and rejected saves,
+Settings navigation, competing gain updates, overlapping Start actions
+and late live-state responses using simulated IPC.
+
+## Live endpoint changes
+
+In `705ed1a`, `RecordingManager` matches a live device by name and role.
+`AudioStreamManager` drains and replaces only that endpoint, preserving the
+chosen-app tap and its original PIDs. While that tap is active, switching to
+a regular output is rejected. If a switch fails, the manager attempts to
+restore the previous endpoint and reports the error. Failed shutdown or
+rollback triggers fatal Stop/save. `live_reconnect` covers synthetic role
+collisions, scope preservation, rollback and terminal callbacks. Physical
+hotplug and loopback continuity still need hardware qualification.

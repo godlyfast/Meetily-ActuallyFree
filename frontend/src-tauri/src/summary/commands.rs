@@ -1,5 +1,6 @@
 use crate::database::repositories::{
     meeting::MeetingsRepository,
+    setting::{SettingsRepository, SummaryTimeout},
     summary::SummaryProcessesRepository, transcript_chunk::TranscriptChunksRepository,
 };
 use crate::state::AppState;
@@ -11,6 +12,7 @@ use crate::summary::language_detection::{
     detect_summary_language, SummaryLanguageDetection,
 };
 use crate::summary::service::SummaryService;
+use crate::summary::{run::SummaryRun, LLMProvider};
 use log::{error as log_error, info as log_info, warn as log_warn};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -19,6 +21,7 @@ use tauri::{AppHandle, Runtime};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SummaryResponse {
     pub status: String,
+    pub process_id: Option<String>,
     #[serde(rename = "meetingName")]
     pub meeting_name: Option<String>,
     pub meeting_id: String,
@@ -29,12 +32,33 @@ pub struct SummaryResponse {
     /// The user edited this summary after it was generated.
     #[serde(rename = "userEdited", default)]
     pub user_edited: bool,
+    #[serde(rename = "actionVersion", default)]
+    pub action_version: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProcessTranscriptResponse {
     pub message: String,
     pub process_id: String,
+}
+
+#[tauri::command]
+pub async fn api_get_summary_timeout(
+    state: tauri::State<'_, AppState>,
+) -> Result<SummaryTimeout, String> {
+    SettingsRepository::get_summary_timeout(state.db_manager.pool())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn api_save_summary_timeout(
+    state: tauri::State<'_, AppState>,
+    timeout: SummaryTimeout,
+) -> Result<(), String> {
+    SettingsRepository::save_summary_timeout(state.db_manager.pool(), timeout)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,8 +106,8 @@ pub async fn api_save_meeting_summary<R: Runtime>(
     meeting_id: String,
     summary: serde_json::Value,
     _auth_token: Option<String>,
-    // False when the app rewrites the summary itself (e.g. moving action
-    // items into their own list); anything else is treated as a user edit.
+    // Older manual clients omit this. Automatic writes now have their own
+    // versioned command; an explicit false must never become a user edit.
     user_edit: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
@@ -107,11 +131,8 @@ pub async fn api_save_meeting_summary<R: Runtime>(
             }))
         }
         Ok(false) => {
-            log_warn!(
-                "Meeting not found or invalid JSON for meeting_id: {}",
-                meeting_id
-            );
-            Err("Meeting not found or can't convert the json".into())
+            log_warn!("No editable summary for meeting_id: {}", meeting_id);
+            Err("The summary is missing or being regenerated.".into())
         }
         Err(e) => {
             log_error!("Failed to save meeting summary for {}: {}", meeting_id, e);
@@ -238,28 +259,54 @@ async fn resolve_meeting_folder(
 
 /// Gets summary status and data (Native SQLx implementation)
 ///
-/// Returns summary status (pending/processing/completed/failed) and parsed result data
+/// Returns the job identity, committed status and parsed summary data.
 #[tauri::command]
 pub async fn api_get_summary<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
     _auth_token: Option<String>,
+    for_export: Option<bool>,
 ) -> Result<SummaryResponse, String> {
-    log_info!(
-        "api_get_summary (native) called for meeting_id: {}",
-        meeting_id
-    );
-    let pool = state.db_manager.pool();
+    summary_snapshot(
+        state.db_manager.pool(),
+        meeting_id,
+        for_export.unwrap_or(false),
+    )
+    .await
+}
 
-    match SummaryProcessesRepository::get_summary_data_for_meeting(pool, &meeting_id).await {
+pub(super) async fn summary_snapshot(
+    pool: &sqlx::SqlitePool,
+    meeting_id: String,
+    for_export: bool,
+) -> Result<SummaryResponse, String> {
+    // Status polling owns interrupted-job recovery. Export must be read-only,
+    // even when opening the meeting would restore a pending job's backup.
+    let snapshot = if for_export {
+        SummaryProcessesRepository::get_summary_data(pool, &meeting_id).await
+    } else {
+        SummaryRun::status(pool, &meeting_id).await
+    };
+    match snapshot {
         Ok(Some(process)) => {
+            let action_version = process.action_version();
             let status = process.status.to_lowercase();
             let error = process.error;
 
-            // Parse result data if it exists (regardless of status)
-            // This allows displaying restored summaries after cancellation or failure
-            let data = if let Some(result_str) = process.result {
+            // A failed or cancelled generation can still have a saved result.
+            let data = if for_export {
+                // Older pending jobs could have a stripped result alongside
+                // the original backup. Don't export a version recovery would replace.
+                let pending = matches!(status.as_str(), "pending" | "processing" | "summarizing");
+                if process.result_backup.is_some()
+                    && (process.result.is_none()
+                        || (pending && process.result != process.result_backup))
+                {
+                    return Err("Saved summary is awaiting recovery.".into());
+                }
+                process.result.map(parse_export_summary).transpose()?
+            } else if let Some(result_str) = process.result {
                 match serde_json::from_str::<serde_json::Value>(&result_str) {
                     Ok(parsed) => Some(parsed),
                     Err(e) => {
@@ -271,56 +318,32 @@ pub async fn api_get_summary<R: Runtime>(
                 None
             };
 
-            // Fetch meeting title from database
-            let meeting_name = match MeetingsRepository::get_meeting(pool, &meeting_id).await {
-                Ok(Some(meeting_details)) => {
-                    log_info!("Fetched meeting title: {}", &meeting_details.title);
-                    Some(meeting_details.title)
-                }
-                Ok(None) => {
-                    log_warn!("Meeting not found for meeting_id: {}", meeting_id);
-                    None
-                }
-                Err(e) => {
-                    log_error!("Failed to fetch meeting title: {}", e);
-                    None
-                }
-            };
-
-            let user_edited = SummaryProcessesRepository::is_user_edited(pool, &meeting_id)
-                .await
-                .unwrap_or(false);
-            let response = SummaryResponse {
-                status: status.clone(),
-                meeting_name,
-                meeting_id: meeting_id.clone(),
+            Ok(SummaryResponse {
+                status,
+                process_id: process.process_id,
+                meeting_name: process.meeting_name,
+                meeting_id,
                 start: process.start_time.map(|t| t.to_rfc3339()),
                 end: process.end_time.map(|t| t.to_rfc3339()),
                 data,
                 error,
-                user_edited,
-            };
-
-            log_info!(
-                "Summary status for {}: {}, has_data: {}, meeting_name: {:?}",
-                meeting_id,
-                status,
-                response.data.is_some(),
-                response.meeting_name
-            );
-            Ok(response)
+                user_edited: process.user_edited,
+                action_version,
+            })
         }
         Ok(None) => {
             log_info!("No summary process found for meeting_id: {}", meeting_id);
 
             // Still fetch meeting title for idle state
-            let meeting_name = match MeetingsRepository::get_meeting(pool, &meeting_id).await {
-                Ok(Some(meeting_details)) => Some(meeting_details.title),
-                _ => None,
-            };
+            let meeting_name = sqlx::query_scalar("SELECT title FROM meetings WHERE id = ?")
+                .bind(&meeting_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| e.to_string())?;
 
             Ok(SummaryResponse {
                 status: "idle".to_string(),
+                process_id: None,
                 meeting_name,
                 meeting_id,
                 start: None,
@@ -328,13 +351,49 @@ pub async fn api_get_summary<R: Runtime>(
                 data: None,
                 error: None,
                 user_edited: false,
+                action_version: None,
             })
         }
+        Err(_) if for_export => Err("Could not read saved summary.".into()),
         Err(e) => {
             log_error!("Error retrieving summary for {}: {}", meeting_id, e);
             Err(format!("Failed to retrieve summary: {}", e))
         }
     }
+}
+
+fn parse_export_summary(raw: String) -> Result<serde_json::Value, String> {
+    // Match visible_summary_text's legacy plain-text fallback. A damaged
+    // object or array (including double-encoded results) is not Markdown.
+    let structured = |text: &str| {
+        let text = text.trim_start();
+        text.starts_with('{') || text.starts_with('[')
+    };
+    let unreadable = "Unreadable saved summary.";
+    match serde_json::from_str(&raw) {
+        Ok(serde_json::Value::String(text)) if structured(&text) => {
+            serde_json::from_str(&text).map_err(|_| unreadable.to_string())
+        }
+        Ok(value) => Ok(value),
+        Err(_) if structured(&raw) || has_wrapped_summary_prefix(&raw) => Err(unreadable.into()),
+        Err(_) => Ok(serde_json::Value::String(raw)),
+    }
+}
+
+fn has_wrapped_summary_prefix(raw: &str) -> bool {
+    // A truncated outer string never reaches the inner JSON parser. Require
+    // an escaped key and colon in the object (or first BlockNote block):
+    // a leading quote alone, even before a Markdown link, is ordinary prose.
+    let Some(inner) = raw.trim_start().strip_prefix('"') else {
+        return false;
+    };
+    let inner = inner.trim_start();
+    let first = inner.strip_prefix('[').unwrap_or(inner).trim_start();
+    first
+        .strip_prefix('{')
+        .and_then(|fields| fields.trim_start().strip_prefix(r#"\""#))
+        .and_then(|key| key.split_once(r#"\""#))
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with(':'))
 }
 
 /// Processes transcript and generates summary (Native SQLx implementation)
@@ -367,9 +426,8 @@ pub async fn api_process_transcript<R: Runtime>(
     let pool = state.db_manager.pool().clone();
     let final_prompt = custom_prompt.unwrap_or_else(|| "".to_string());
     let final_template_id = template_id.unwrap_or_else(|| "daily_standup".to_string());
-    let process_id = Uuid::new_v4().to_string();
-    let registration = SummaryService::try_register_cancellation_token(&m_id)
-        .ok_or_else(|| "Summary generation is already active for this meeting".to_string())?;
+    let run = SummaryRun::start(&pool, &m_id, &LLMProvider::from_str(&model)?).await?;
+    let process_id = run.id.clone();
 
     // Normalise empty / whitespace-only to None so "" and null behave identically
     let summary_language = summary_language.and_then(|s| {
@@ -377,19 +435,12 @@ pub async fn api_process_transcript<R: Runtime>(
         if t.is_empty() { None } else { Some(t.to_string()) }
     });
 
-    // Create or reset the process entry in the database
-    if let Err(error) = SummaryProcessesRepository::create_or_reset_process(&pool, &m_id).await {
-        SummaryService::cleanup_cancellation_token(&m_id, &registration);
-        return Err(format!("Failed to initialize process: {}", error));
-    }
-
-    log_info!("✓ Summary process initialized for meeting_id: {}", &m_id);
-
-    // Save transcript chunks data (matching Python backend behavior)
+    // No pending row is visible until preparation succeeds. The reservation
+    // drops on every early return and moves into the worker on success.
     let chunk_size = _chunk_size.unwrap_or(40000);
     let overlap = _overlap.unwrap_or(1000);
 
-    if let Err(error) = TranscriptChunksRepository::save_transcript_data(
+    TranscriptChunksRepository::save_transcript_data(
         &pool,
         &m_id,
         &text,
@@ -399,33 +450,17 @@ pub async fn api_process_transcript<R: Runtime>(
         overlap,
     )
     .await
-    {
-        if let Err(status_error) =
-            SummaryProcessesRepository::update_process_failed(&pool, &m_id, &error.to_string())
-                .await
-        {
-            log_error!(
-                "Failed to mark summary setup failure for {}: {}",
-                m_id,
-                status_error
-            );
-        }
-        SummaryService::cleanup_cancellation_token(&m_id, &registration);
-        return Err(format!("Failed to save transcript data: {}", error));
-    }
-
-    log_info!("✓ Transcript chunks saved for meeting_id: {}", &m_id);
+    .map_err(|error| format!("Failed to save transcript data: {error}"))?;
+    SummaryProcessesRepository::create_or_reset_process(&pool, &m_id, &process_id)
+        .await
+        .map_err(|error| format!("Failed to initialize process: {error}"))?;
 
     // Spawn background task for actual processing
-    let meeting_id_clone = m_id.clone();
-    let process_id_clone = process_id.clone();
     tauri::async_runtime::spawn(async move {
         SummaryService::process_transcript_background(
             app,
             pool,
-            meeting_id_clone.clone(),
-            process_id_clone,
-            registration,
+            run,
             text,
             model,
             model_name,
@@ -444,39 +479,9 @@ pub async fn api_process_transcript<R: Runtime>(
     })
 }
 
-/// Cancels an ongoing summary generation process
-///
-/// This command triggers the cancellation token for the specified meeting,
-/// stopping the summary generation gracefully.
+/// True means Stop won the race. The worker publishes the committed outcome;
+/// false means a stale ID or an already finishing job, never a successful Stop.
 #[tauri::command]
-pub async fn api_cancel_summary<R: Runtime>(
-    _app: AppHandle<R>,
-    state: tauri::State<'_, AppState>,
-    meeting_id: String,
-) -> Result<serde_json::Value, String> {
-    log_info!("api_cancel_summary called for meeting_id: {}", meeting_id);
-
-    // Trigger cancellation via the service
-    let cancelled = SummaryService::cancel_summary(&meeting_id);
-
-    if cancelled {
-        // Update database status to cancelled
-        let pool = state.db_manager.pool();
-        if let Err(e) = SummaryProcessesRepository::update_process_cancelled(pool, &meeting_id).await {
-            log_error!("Failed to update DB status to cancelled for {}: {}", meeting_id, e);
-            return Err(format!("Failed to update cancellation status: {}", e));
-        }
-
-        log_info!("Successfully cancelled summary generation for meeting_id: {}", meeting_id);
-        Ok(serde_json::json!({
-            "message": "Summary generation cancelled successfully",
-            "meeting_id": meeting_id,
-        }))
-    } else {
-        log_warn!("No active summary generation found for meeting_id: {}", meeting_id);
-        Ok(serde_json::json!({
-            "message": "No active summary generation to cancel",
-            "meeting_id": meeting_id,
-        }))
-    }
+pub fn api_cancel_summary(meeting_id: String, process_id: String) -> bool {
+    SummaryRun::cancel(&meeting_id, &process_id)
 }

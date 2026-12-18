@@ -12,6 +12,7 @@ import { MotionGlobalConfig } from 'framer-motion';
 import * as fx from './fixtures';
 import { handleLiveCommand } from './live';
 import { CUSTOM_CHROME_CLASS } from '@/lib/window-chrome';
+import { replaceSpeakerComponent, splitSpeakerLabel } from '@/utils/speakerUtils';
 
 type Args = Record<string, any>;
 
@@ -40,6 +41,8 @@ const state = {
   links: fx.speakerLinks.map((link) => ({ ...link })),
   notes: new Map<string, { markdown: string | null; json: unknown[] | null; updatedAt: string }>(),
   summaries: new Map<string, string | null>(),
+  summaryChanges: new Map<string, 'edited' | 'extracted'>(),
+  summaryTimeout: { minutes: 5 } as { minutes: number } | 'unlimited',
   actionItems: [] as ActionItemRow[],
   actionSynced: new Set<string>(),
   transcripts: new Map<string, fx.PreviewTranscript[]>(),
@@ -153,6 +156,11 @@ function previewPeaks(meetingId: string): number[] {
 function summary(meetingId: string) {
   if (!state.summaries.has(meetingId)) state.summaries.set(meetingId, fx.summaryFor(meetingId));
   return state.summaries.get(meetingId) ?? null;
+}
+
+// Fixtures have one initial version; a save or extraction retires it.
+function actionVersion(meetingId: string) {
+  return summary(meetingId) && !state.summaryChanges.has(meetingId) ? `preview:${meetingId}` : null;
 }
 
 function meeting(meetingId: string) {
@@ -390,6 +398,8 @@ function handle(cmd: string, args: Args): unknown {
     case 'set_meeting_detection_settings':
       state.meetingDetection = { ...state.meetingDetection, ...args.settings };
       return null;
+    case 'take_tray_recording_start':
+      return false;
     case 'is_recording':
       return false;
     case 'get_recording_state':
@@ -466,6 +476,11 @@ function handle(cmd: string, args: Args): unknown {
       return new Promise((resolve) => setTimeout(() => resolve(previewPeaks(String(args.filePath).slice(PREVIEW_AUDIO.length))), 300));
     case 'api_get_model_config':
       return { provider: 'ollama', model: 'llama3.2:3b', whisperModel: 'large-v3', apiKey: null, ollamaEndpoint: null };
+    case 'api_get_summary_timeout':
+      return state.summaryTimeout;
+    case 'api_save_summary_timeout':
+      state.summaryTimeout = args.timeout;
+      return null;
     case 'api_get_transcript_config':
       return { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v3-int8', apiKey: null };
     case 'api_list_templates':
@@ -548,7 +563,7 @@ function handle(cmd: string, args: Args): unknown {
       };
     }
     case 'api_get_meeting_transcripts': {
-      const rows = transcripts(args.meetingId);
+      const rows = transcripts(args.meetingId).filter(row => !args.speakerLabels || args.speakerLabels.includes(row.speaker));
       const offset = args.offset ?? 0;
       const limit = args.limit ?? 100;
       return { transcripts: rows.slice(offset, offset + limit), total_count: rows.length, has_more: offset + limit < rows.length };
@@ -559,11 +574,20 @@ function handle(cmd: string, args: Args): unknown {
     }
     case 'api_get_summary': {
       const text = summary(args.meetingId);
-      return text ? { status: 'completed', data: { markdown: text } } : { status: 'idle', data: null };
+      return {
+        meeting_id: args.meetingId, process_id: null, status: text ? 'completed' : 'idle',
+        data: text ? { markdown: text } : null,
+        userEdited: state.summaryChanges.get(args.meetingId) === 'edited',
+        actionVersion: actionVersion(args.meetingId),
+      };
     }
     case 'api_save_meeting_summary': {
+      if (args.userEdit === false) throw new Error('Automatic changes require a versioned action-item sync');
       const data = args.summary ?? {};
-      if (typeof data.markdown === 'string') state.summaries.set(args.meetingId, data.markdown);
+      if (typeof data.markdown === 'string') {
+        state.summaries.set(args.meetingId, data.markdown);
+        state.summaryChanges.set(args.meetingId, 'edited');
+      }
       return null;
     }
     case 'api_save_transcript': {
@@ -593,7 +617,8 @@ function handle(cmd: string, args: Args): unknown {
         })),
       );
       state.summaries.set(id, null);
-      return { meeting_id: id };
+      if (args.initialNotes) state.notes.set(id, { ...args.initialNotes, updatedAt: now() });
+      return { meeting_id: id, notes_saved: args.initialNotes ? true : null };
     }
     case 'api_save_meeting_title': {
       const entry = meeting(args.meetingId);
@@ -601,9 +626,11 @@ function handle(cmd: string, args: Args): unknown {
       return null;
     }
     case 'api_delete_meeting':
+      if (!meeting(args.meetingId)) throw new Error('Meeting not found');
       state.meetings = state.meetings.filter((entry) => entry.id !== args.meetingId);
+      state.notes.delete(args.meetingId);
       state.actionItems = state.actionItems.filter((item) => item.meetingId !== args.meetingId);
-      return null;
+      return { status: 'success' };
     case 'api_set_meetings_group':
       for (const entry of state.meetings) {
         if ((args.meetingIds as string[]).includes(entry.id)) entry.group_id = args.groupId ?? null;
@@ -614,6 +641,7 @@ function handle(cmd: string, args: Args): unknown {
       return notes ?? null;
     }
     case 'api_save_meeting_notes':
+      if (!meeting(args.meetingId)) throw new Error('Meeting not found');
       state.notes.set(args.meetingId, { markdown: args.markdown ?? null, json: args.json ?? null, updatedAt: now() });
       return null;
     case 'api_get_meeting_audio':
@@ -763,8 +791,8 @@ function handle(cmd: string, args: Args): unknown {
       const target = args.to || 'Speaker 1';
       let count = 0;
       for (const row of rows) {
-        if (row.speaker === args.from) {
-          row.speaker = target;
+        if (row.speaker && splitSpeakerLabel(row.speaker).includes(args.from)) {
+          row.speaker = replaceSpeakerComponent(row.speaker, args.from, target);
           count += 1;
         }
       }
@@ -772,7 +800,9 @@ function handle(cmd: string, args: Args): unknown {
     }
     case 'reassign_transcript_speaker': {
       const row = transcripts(args.meetingId).find((entry) => entry.id === args.transcriptId);
-      if (row) row.speaker = args.to || 'Speaker 1';
+      if (row) row.speaker = args.from && row.speaker
+        ? replaceSpeakerComponent(row.speaker, args.from, args.to || 'Speaker 1')
+        : args.to || 'Speaker 1';
       return { speaker: args.to || 'Speaker 1', count: row ? 1 : 0, removedName: !args.to };
     }
 
@@ -828,6 +858,10 @@ function handle(cmd: string, args: Args): unknown {
       state.actionItems = state.actionItems.filter((entry) => entry.id !== args.id);
       return null;
     case 'api_sync_ai_action_items': {
+      if (!args.expectedVersion || args.expectedVersion !== actionVersion(args.meetingId)) return false;
+      state.summaryChanges.set(args.meetingId, 'extracted');
+      if (!args.summary) return true;
+      state.summaries.set(args.meetingId, args.summary.markdown);
       state.actionSynced.add(args.meetingId);
       state.actionItems = state.actionItems.filter((item) => item.meetingId !== args.meetingId || item.source !== 'ai' || item.edited);
       (args.items as any[]).forEach((draft, index) => {
@@ -850,7 +884,7 @@ function handle(cmd: string, args: Args): unknown {
           updatedAt: now(),
         });
       });
-      return state.actionItems.filter((item) => item.meetingId === args.meetingId).map(actionView);
+      return true;
     }
     case 'api_list_unsynced_action_meetings':
       return [];
