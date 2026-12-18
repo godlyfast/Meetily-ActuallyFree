@@ -4,8 +4,9 @@
 //! Do not search PATH or accept an environment-selected DLL for the desktop app.
 //!
 //! Linux with the `onnx-cuda` feature: the runtime is loaded at run time, from `ORT_DYLIB_PATH`
-//! if set, otherwise `libonnxruntime.so.1` next to the executable or from the system (e.g. Arch's
-//! `onnxruntime-cuda`), so that the speaker model can use its CUDA provider. Sessions fall back to
+//! if set, otherwise `libonnxruntime.so.1` next to the executable (where `build-linux-cuda.sh
+//! install` puts the pinned runtime) or from the system, so that the speaker model can use its CUDA
+//! provider. Sessions fall back to
 //! the CPU provider when CUDA is unavailable. Without a runtime, recording cannot start. Other
 //! builds link ONNX Runtime statically and need no set-up.
 
@@ -101,7 +102,7 @@ mod linux {
         // SAFETY: this is the library ort is about to load; loading runs its initializers. The
         // symbol and the version string are used only while `library` is alive.
         let library = unsafe { libloading::Library::new(path) }.map_err(|error| {
-            format!("Cannot load ONNX Runtime ({path}): {error}. Install onnxruntime-cuda or set ORT_DYLIB_PATH, then restart Meetily.")
+            format!("Cannot load ONNX Runtime ({path}): {error}. Reinstall Meetily with its ONNX Runtime or set ORT_DYLIB_PATH, then restart Meetily.")
         })?;
         let version = unsafe {
             let get_api_base = library
@@ -132,6 +133,18 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn a_runtime_next_to_the_executable_is_preferred() {
+            let name = format!("libonnxruntime-resolve-test-{}.so", std::process::id());
+            let beside = std::env::current_exe().unwrap().with_file_name(&name);
+            std::fs::write(&beside, b"").unwrap();
+            let resolved = super::resolve(&name);
+            std::fs::remove_file(&beside).unwrap();
+            assert_eq!(resolved, beside.to_string_lossy());
+            assert_eq!(super::resolve("libonnxruntime-absent.so.1"), "libonnxruntime-absent.so.1");
+            assert_eq!(super::resolve("/opt/x/libonnxruntime.so.1"), "/opt/x/libonnxruntime.so.1");
+        }
+
         #[test]
         fn only_supported_runtime_versions_are_accepted() {
             assert!(super::supported("1.22.0") && super::supported("1.32.0"));
