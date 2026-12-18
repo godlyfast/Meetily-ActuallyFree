@@ -22,7 +22,6 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { motion } from 'framer-motion';
 import { GitMerge, Mic } from 'lucide-react';
 import { useAutoScroll } from '@/hooks/useAutoScroll';
-import { useTranscriptStreaming } from '@/hooks/useTranscriptStreaming';
 import { useUserName } from '@/hooks/useUserName';
 import { TranscriptSegmentData } from '@/types';
 import { Spinner } from '@/components/ui/spinner';
@@ -43,8 +42,6 @@ export interface VirtualizedTranscriptViewProps {
   isPaused?: boolean;
   isProcessing?: boolean;
   isStopping?: boolean;
-  /** Typewriter effect for the newest live line. */
-  enableStreaming?: boolean;
   showConfidence?: boolean;
   /** Never auto-scroll (the meeting page scrolls on the user's terms). */
   disableAutoScroll?: boolean;
@@ -149,7 +146,6 @@ const TurnRow = memo(function TurnRow({
   text,
   textMode,
   colorIndex,
-  isStreaming,
   userName,
   active,
   flash,
@@ -163,7 +159,6 @@ const TurnRow = memo(function TurnRow({
   textMode: TranscriptTextMode;
   /** The speaker's colour slot in this meeting, kept through renames. */
   colorIndex?: number;
-  isStreaming: boolean;
   userName: string;
   active: boolean;
   flash: boolean;
@@ -236,7 +231,7 @@ const TurnRow = memo(function TurnRow({
           )}
           style={isYou ? undefined : ({ '--chip': speakerColorValue(speaker, colorIndex) } as React.CSSProperties)}
         >
-          <p className={cn('text-sm leading-relaxed text-af-text', isStreaming && 'opacity-80')}>{shown}</p>
+          <p className="text-sm leading-relaxed text-af-text">{shown}</p>
         </div>
       </div>
     </div>
@@ -249,7 +244,6 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   isPaused = false,
   isProcessing = false,
   isStopping = false,
-  enableStreaming = false,
   disableAutoScroll = false,
   hasMore = false,
   isLoadingMore = false,
@@ -303,7 +297,6 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     disableAutoScroll,
   });
 
-  const { streamingSegmentId, getDisplayText } = useTranscriptStreaming(turns, isRecording, enableStreaming);
   const useVirtualization = turns.length >= VIRTUALIZATION_THRESHOLD;
   const activeIndex = useMemo(() => activeTurnIndex(turns, playbackTime), [turns, playbackTime]);
   const flashIndex = useMemo(
@@ -374,10 +367,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   const row = (turn: Turn, index: number) => (
     <TurnRow
       turn={turn}
-      text={getDisplayText(turn)}
+      text={turn.text}
       textMode={textMode}
       colorIndex={turn.speaker ? colorIndices.get(speakerKey(turn.speaker)) : undefined}
-      isStreaming={streamingSegmentId === turn.id}
       userName={userName}
       active={index === activeIndex}
       flash={index === flashIndex}

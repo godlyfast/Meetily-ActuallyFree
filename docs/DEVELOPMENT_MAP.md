@@ -127,6 +127,8 @@ recording_commands.rs: start command
         -> Nemotron selected: query streaming timeline by turn start + duration
         -> transcript-update event
            -> frontend TranscriptContext + live transcript view
+              (VirtualizedTranscriptView merges same-speaker segments <2.5 s apart into one
+              turn and shows its full text at once; the old typewriter hid merged text)
            -> native recording transcript accumulator/save path
 ```
 
