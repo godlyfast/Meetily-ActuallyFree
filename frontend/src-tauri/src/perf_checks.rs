@@ -16,8 +16,8 @@
 //! ```
 //!
 //! The other checks: `whisper_segments`, `vad_tracks`, `vad_live`, `nemotron_live`,
-//! `nemotron_offline`. Run one at a time (`--test-threads=1`): CPU time is measured for the whole
-//! process, so checks running side by side would count each other's work.
+//! `nemotron_offline`, `live_replay`. Run one at a time (`--test-threads=1`): CPU time is measured
+//! for the whole process, so checks running side by side would count each other's work.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -293,6 +293,89 @@ fn vad_live() {
     system_segments.extend(system_vad.flush().expect("system VAD"));
     println!("PERF vad-live segments={}", mic_segments.len() + system_segments.len());
     dump_segments(&[("mic", speech_rows(&mic_segments)), ("system", speech_rows(&system_segments))]);
+}
+
+/// The live engines together, in real time, as a recording runs them: both VAD sessions fed 50 ms
+/// windows, finished speech transcribed by Parakeet on one worker thread, and the system track
+/// fed to live Nemotron on another. Reports process CPU and how long each speech segment waited
+/// for its transcript. `MEETILY_PERF_REPLAY_START` / `_SECONDS` pick the stretch (default 0 / 180).
+#[test]
+#[ignore = "Timing check: needs MEETILY_PERF_AUDIO_DIR, MEETILY_PARAKEET_TEST_MODEL and MEETILY_NEMOTRON_MODEL"]
+fn live_replay() {
+    use crate::audio::vad::ContinuousVadProcessor;
+    use crate::diarization::nemotron::NemotronDiarizationModel;
+    use std::sync::mpsc;
+    const WINDOW: usize = 800;
+
+    let input = Input::load();
+    let length = input.mic.len().min(input.system.len());
+    let start = (env_number("MEETILY_PERF_REPLAY_START").unwrap_or(0) as usize * SAMPLE_RATE as usize).min(length);
+    let end = (start + env_number("MEETILY_PERF_REPLAY_SECONDS").unwrap_or(180) as usize * SAMPLE_RATE as usize).min(length);
+    assert!(end > start, "MEETILY_PERF_REPLAY_START is past the end of the recording");
+
+    let mut parakeet = crate::parakeet_engine::ParakeetModel::new(env_path("MEETILY_PARAKEET_TEST_MODEL"), true)
+        .expect("load Parakeet model");
+    parakeet.transcribe_samples(vec![0.0; 16_000], None).expect("warm-up");
+    let mut nemotron =
+        NemotronDiarizationModel::new(env_path("MEETILY_NEMOTRON_MODEL"), 8, 0.5).expect("load Nemotron model");
+    nemotron.enable_live_streaming().expect("live profile");
+    nemotron.feed(&vec![0.0; 2 * SAMPLE_RATE as usize]).expect("warm-up");
+    nemotron.reset_streaming_state();
+    let make = || {
+        let mut vad = ContinuousVadProcessor::new_with_thresholds(SAMPLE_RATE as u32, 800, 0.20, 0.10).expect("VAD");
+        vad.set_max_speech_duration_ms(6000);
+        vad
+    };
+    let (mut mic_vad, mut system_vad) = (make(), make());
+
+    let (speech, speech_queue) = mpsc::channel::<(Instant, Vec<f32>)>();
+    let transcriber = std::thread::spawn(move || {
+        let mut waits = Vec::new();
+        for (ready, samples) in speech_queue {
+            parakeet.transcribe_samples(samples, None).expect("transcribe");
+            waits.push(ready.elapsed().as_secs_f64() * 1000.0);
+        }
+        waits
+    });
+    let (system_audio, system_queue) = mpsc::channel::<Vec<f32>>();
+    let speaker = std::thread::spawn(move || {
+        let mut segments = 0;
+        for window in system_queue {
+            segments += nemotron.feed(&window).expect("feed").len();
+        }
+        segments + nemotron.flush().expect("flush").len()
+    });
+
+    let mut run = Run::start();
+    let began = Instant::now();
+    for (index, (mic, system)) in
+        input.mic[start..end].chunks(WINDOW).zip(input.system[start..end].chunks(WINDOW)).enumerate()
+    {
+        let due = Duration::from_secs_f64((index * WINDOW) as f64 / SAMPLE_RATE);
+        std::thread::sleep(due.saturating_sub(began.elapsed()));
+        let call = Instant::now();
+        let finished = mic_vad.process_audio(mic).expect("mic VAD").into_iter().chain(system_vad.process_audio(system).expect("system VAD"));
+        for segment in finished {
+            speech.send((Instant::now(), segment.samples)).expect("transcriber");
+        }
+        system_audio.send(system.to_vec()).expect("speaker worker");
+        run.record(0.0, call.elapsed(), "");
+    }
+    for segment in mic_vad.flush().expect("mic VAD").into_iter().chain(system_vad.flush().expect("system VAD")) {
+        speech.send((Instant::now(), segment.samples)).expect("transcriber");
+    }
+    drop((speech, system_audio));
+    let mut waits = transcriber.join().expect("transcriber");
+    let speakers = speaker.join().expect("speaker worker");
+    run.audio_s = (end - start) as f64 / SAMPLE_RATE;
+    run.report("live-replay");
+    waits.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let at = |q: f64| waits.get(((waits.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0.0);
+    println!(
+        "PERF live-replay speech_segments={} transcript_wait_p50_ms={:.0} p90_ms={:.0} max_ms={:.0} speaker_segments={speakers}",
+        waits.len(), at(0.5), at(0.9), at(1.0),
+    );
+    report_gpu_memory("live-replay");
 }
 
 /// Live speaker detection, fed the way the live worker feeds it: 50 ms windows in real time.
