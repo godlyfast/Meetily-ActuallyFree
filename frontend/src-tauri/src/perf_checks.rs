@@ -6,7 +6,10 @@
 //!
 //! Optional: `MEETILY_PERF_LIMIT` (first N segments), `MEETILY_PERF_PACE_MS` (idle time after
 //! each call, to mimic a live meeting; idle CPU from spinning threads then shows up in `cpu_s`),
-//! `MEETILY_PERF_NEMOTRON_SECONDS` (length of the live speaker-detection run, default 60).
+//! `MEETILY_PERF_NEMOTRON_SECONDS` (length of the live speaker-detection run, default 60),
+//! `MEETILY_PERF_DUMP` (file to write the speaker segments or transcribed texts to, as JSON, for
+//! comparing runs).
+//! GPU memory held by the test process is reported when `nvidia-smi` is available.
 //!
 //! ```text
 //! cargo test --release --lib perf_checks::parakeet -- --ignored --nocapture
@@ -84,6 +87,34 @@ fn cpu_seconds() -> f64 {
     (fields[11].parse::<f64>().unwrap() + fields[12].parse::<f64>().unwrap()) / 100.0
 }
 
+/// GPU memory held by this process, in MiB, as `nvidia-smi` reports it.
+fn gpu_memory_mib() -> Option<u64> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    let pid = std::process::id().to_string();
+    String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
+        let (process, mib) = line.split_once(',')?;
+        if process.trim() == pid { mib.trim().parse().ok() } else { None }
+    })
+}
+
+fn report_gpu_memory(label: &str) {
+    match gpu_memory_mib() {
+        Some(mib) => println!("PERF {label} vram_mib={mib}"),
+        None => println!("PERF {label} vram_mib=none"),
+    }
+}
+
+/// Speaker segments as `[start_s, end_s, speaker]` per track, written to `MEETILY_PERF_DUMP`.
+fn dump_segments(tracks: &[(&str, Vec<[f64; 3]>)]) {
+    let Ok(path) = std::env::var("MEETILY_PERF_DUMP") else { return };
+    let value: serde_json::Map<String, serde_json::Value> =
+        tracks.iter().map(|(track, segments)| (track.to_string(), serde_json::json!(segments))).collect();
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap_or_else(|error| panic!("write {path}: {error}"));
+}
+
 struct Run {
     started: Instant,
     cpu_at_start: f64,
@@ -133,12 +164,18 @@ fn parakeet_segments() {
     model.transcribe_samples(vec![0.0; 16_000], None).expect("warm-up");
 
     let mut run = Run::start();
+    let mut texts = Vec::new();
     for segment in &input.segments {
         let samples = input.samples(segment);
         let call = Instant::now();
         let result = model.transcribe_samples(samples, None).expect("transcribe");
         run.record(segment.end - segment.start, call.elapsed(), &result.text);
+        texts.push(result.text);
         std::thread::sleep(input.pace);
+    }
+    report_gpu_memory("parakeet");
+    if let Ok(path) = std::env::var("MEETILY_PERF_DUMP") {
+        std::fs::write(&path, serde_json::to_vec(&texts).unwrap()).unwrap_or_else(|error| panic!("write {path}: {error}"));
     }
     run.report("parakeet");
 }
@@ -180,6 +217,24 @@ async fn whisper_segments() {
     run.report(&format!("whisper model={model_name}"));
 }
 
+/// Speech detection (Silero VAD) over each whole track, as the post-call pass runs it. The live
+/// pipeline runs the same model on both tracks continuously, so this is also its cost per second.
+#[test]
+#[ignore = "Timing check: needs MEETILY_PERF_AUDIO_DIR"]
+fn vad_tracks() {
+    let input = Input::load();
+    let mut run = Run::start();
+    for (track, samples) in [("mic", &input.mic), ("system", &input.system)] {
+        let call = Instant::now();
+        let segments = crate::audio::vad::get_speech_chunks(samples, 400).expect("VAD");
+        let elapsed = call.elapsed();
+        let audio_s = samples.len() as f64 / SAMPLE_RATE;
+        println!("PERF vad track={track} audio_s={audio_s:.1} s={:.2} segments={}", elapsed.as_secs_f64(), segments.len());
+        run.record(audio_s, elapsed, "");
+    }
+    run.report("vad");
+}
+
 /// Live speaker detection, fed the way the live worker feeds it: 50 ms windows in real time.
 /// Idle CPU between inference steps is part of what is measured.
 #[test]
@@ -201,18 +256,63 @@ fn nemotron_live() {
     model.reset_streaming_state();
 
     let mut run = Run::start();
+    let mut segments = Vec::new();
     let began = Instant::now();
     for (index, window) in input.system[start..end].chunks(WINDOW).enumerate() {
         let due = Duration::from_secs_f64((index * WINDOW) as f64 / SAMPLE_RATE);
         std::thread::sleep(due.saturating_sub(began.elapsed()));
         let call = Instant::now();
-        model.feed(window).expect("feed");
+        segments.extend(model.feed(window).expect("feed"));
         let elapsed = call.elapsed();
-        // Most windows are only buffered; count the ones that ran the model.
-        if elapsed > Duration::from_millis(5) {
+        // Most windows are only buffered (microseconds); count the ones that ran the model.
+        if elapsed > Duration::from_millis(1) {
             run.record(0.0, elapsed, "");
         }
     }
     run.audio_s = (end - start) as f64 / SAMPLE_RATE;
+    report_gpu_memory("nemotron-live");
+    dump_segments(&[(
+        "system",
+        segments
+            .iter()
+            .map(|s| [s.start as f64 / SAMPLE_RATE, s.end as f64 / SAMPLE_RATE, s.speaker_id as f64])
+            .collect(),
+    )]);
     run.report("nemotron-live");
+}
+
+/// Post-call speaker detection as `diarize_meeting` runs it with Nemotron: one model for the
+/// whole microphone track, a state reset, then the whole system track. Loading the model
+/// (which includes checking its SHA-256) is timed separately.
+#[test]
+#[ignore = "Timing check: needs MEETILY_PERF_AUDIO_DIR and MEETILY_NEMOTRON_MODEL"]
+fn nemotron_offline() {
+    use crate::diarization::nemotron::NemotronDiarizationModel;
+
+    let input = Input::load();
+    let loading = Instant::now();
+    let mut model =
+        NemotronDiarizationModel::new(env_path("MEETILY_NEMOTRON_MODEL"), 8, 0.5).expect("load Nemotron model");
+    println!("PERF nemotron-load s={:.2}", loading.elapsed().as_secs_f64());
+
+    let mut run = Run::start();
+    let mut tracks = Vec::new();
+    for (track, samples) in [("mic", &input.mic), ("system", &input.system)] {
+        model.reset_streaming_state();
+        let call = Instant::now();
+        let result = model.diarize(samples, SAMPLE_RATE as u32).expect("diarize");
+        let elapsed = call.elapsed();
+        let audio_s = samples.len() as f64 / SAMPLE_RATE;
+        println!(
+            "PERF nemotron-offline track={track} audio_s={audio_s:.1} s={:.2} segments={} speakers={}",
+            elapsed.as_secs_f64(),
+            result.segments.len(),
+            result.num_speakers,
+        );
+        run.record(audio_s, elapsed, "");
+        tracks.push((track, result.segments.iter().map(|s| [s.start as f64, s.end as f64, s.speaker as f64]).collect()));
+    }
+    report_gpu_memory("nemotron-offline");
+    dump_segments(&tracks);
+    run.report("nemotron-offline");
 }
