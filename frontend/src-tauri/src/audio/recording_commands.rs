@@ -15,6 +15,11 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
 
 use super::{
+    devices::{AudioDevice, DeviceType},
+    recording_manager::ReconnectResult,
+    recording_preferences::{load_recording_preferences, RecordingPreferences},
+    recording_state::InitialMutes,
+    stream::OutputSwitch,
     get_device_and_config,
     parse_audio_device,
     default_input_device,   // Get default microphone
@@ -56,6 +61,10 @@ async fn start_live_diarization<R: Runtime>(app: &AppHandle<R>) {
 static IS_RECORDING: AtomicBool = AtomicBool::new(false);
 static IS_STOPPING: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn is_stopping() -> bool {
+    IS_STOPPING.load(Ordering::SeqCst)
+}
+
 struct StopGuard;
 
 impl Drop for StopGuard {
@@ -67,6 +76,10 @@ impl Drop for StopGuard {
 /// Whether a recording session is currently active (for the auto compact bar).
 pub fn is_recording_active() -> bool {
     IS_RECORDING.load(Ordering::SeqCst)
+}
+
+pub(crate) fn recording_busy() -> bool {
+    is_recording_active() || IS_STOPPING.load(Ordering::SeqCst)
 }
 
 /// Rechecked by the minibar lifecycle after acquiring its own serialization
@@ -114,16 +127,20 @@ fn install_fatal_error_callback<R: Runtime>(
     app: &AppHandle<R>,
 ) {
     let app_for_error = app.clone();
+    let owner = Arc::downgrade(manager.get_state());
     manager.set_error_callback(move |error| {
         let _ = app_for_error.emit("recording-error", error.user_message());
         let app_for_stop = app_for_error.clone();
+        let owner = owner.clone();
         tauri::async_runtime::spawn(async move {
             // A stream can fail while startup is still installing global state.
             // Serialize teardown behind startup so final-save never races a
             // missing manager/listener or a late recording-started event.
             let _engine_lifecycle_guard =
                 super::common::acquire_engine_lifecycle_lock().await;
-            if IS_RECORDING.load(Ordering::SeqCst) {
+            let current = RECORDING_MANAGER.lock().unwrap().as_ref()
+                .is_some_and(|manager| owner.ptr_eq(&Arc::downgrade(manager.get_state())));
+            if current && IS_RECORDING.load(Ordering::SeqCst) {
                 let _ = stop_recording_inner(
                     app_for_stop,
                     RecordingArgs {
@@ -159,8 +176,7 @@ fn install_capture_warning_callback<R: Runtime>(
     });
 }
 
-fn map_recording_start_error<R: Runtime>(app: &AppHandle<R>, error: anyhow::Error) -> String {
-    crate::tray::update_tray_menu(app);
+fn map_recording_start_error(error: anyhow::Error) -> String {
     if error.downcast_ref::<crate::onnx_runtime::InitializationError>().is_some() {
         log::error!("Transcription runtime startup failed: {error:#}");
         if cfg!(all(target_os = "linux", feature = "onnx-cuda")) {
@@ -179,6 +195,38 @@ fn start_windows_audio_route_monitor<R: Runtime>(
     manager: &RecordingManager,
     system_device_name: Option<String>,
 ) {
+    // One bounded wakeup channel per ordinary loopback session. Only this
+    // consumer touches Tauri and the Zoom route monitor, never the CPAL thread.
+    let mut changes = manager.get_state().listen_for_output_changes();
+    let session_id = manager.get_state().session_id();
+    let handle = app.clone();
+    tokio::spawn(async move {
+        while changes.recv().await.is_some() {
+            let app = handle.clone();
+            let sent = tokio::task::spawn_blocking(move || {
+                let guard = RECORDING_MANAGER.lock().unwrap();
+                let manager = guard.as_ref()?;
+                if IS_STOPPING.load(Ordering::SeqCst) || manager.get_state().session_id() != session_id {
+                    return None;
+                }
+                let change = manager.output_switch()?;
+                if change.status == super::stream::OutputStatus::Confirmed {
+                    super::windows_audio_sessions::start_monitoring(app.clone(), change.device_name.clone());
+                } else {
+                    super::windows_audio_sessions::stop_monitoring();
+                }
+                drop(guard);
+                if let Err(error) = app.emit_to("main", "recording-output-changed", change) {
+                    warn!("Could not notify the recorder of an output change: {error}");
+                }
+                Some(())
+            }).await;
+            if !matches!(sent, Ok(Some(()))) {
+                break;
+            }
+        }
+    });
+
     let system_capture_active = manager
         .get_state()
         .active_capture_sources()
@@ -233,32 +281,77 @@ pub struct TranscriptionStatus {
 // RECORDING COMMANDS
 // ============================================================================
 
+async fn preferences_for_start<R: Runtime>(app: &AppHandle<R>) -> Result<RecordingPreferences, String> {
+    load_recording_preferences(app).await.map_err(|error| {
+        warn!("Cannot load recording preferences: {error}");
+        "Could not read recording preferences. Check recording_preferences.json before starting again.".to_string()
+    })
+}
+
+// A disconnected endpoint can use the existing same-kind default. A malformed
+// choice must not open another source or tag output as the user's microphone.
+fn capture_device(name: &str, expected: DeviceType) -> Result<AudioDevice, String> {
+    parse_audio_device(name)
+        .ok()
+        .filter(|device| device.device_type == expected)
+        .ok_or_else(|| {
+            let lane = match expected {
+                DeviceType::Input => "microphone",
+                DeviceType::Output => "output",
+            };
+            format!("Invalid recording preferences: Choose a valid {lane} on the recording card.")
+        })
+}
+
+// Linux resolves both lanes in devices::platform::linux::resolve_recording_devices.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn resolve_system_device(
+    name: Option<&str>,
+    per_app_enabled: bool,
+) -> Result<Option<Arc<AudioDevice>>, String> {
+    // Windows process loopback has no output endpoint. The manager validates
+    // the chosen targets separately and will reject an empty or invalid list.
+    if cfg!(target_os = "windows") && per_app_enabled {
+        return Ok(None);
+    }
+    if let Some(name) = name {
+        let device = capture_device(name, DeviceType::Output)?;
+        match get_device_and_config(&device).await {
+            Ok(_) => return Ok(Some(Arc::new(device))),
+            Err(error) => warn!("Requested output '{name}' is unavailable ({error}); using the current default"),
+        }
+    }
+    Ok(default_output_device().ok().map(Arc::new))
+}
+
 /// Start recording with default devices
 pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    start_recording_with_meeting_name(app, None).await
+    start_recording_with_meeting_name(app, None, InitialMutes::default()).await
 }
 
 /// Start recording with default devices and optional meeting name
 pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
+    initial_mutes: InitialMutes,
 ) -> Result<(), String> {
     track(
         Stage::RecordingStart,
-        start_recording_with_meeting_name_inner(app, meeting_name),
+        start_recording_with_meeting_name_inner(app, meeting_name, initial_mutes),
     ).await
 }
 
 async fn start_recording_with_meeting_name_inner<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
+    initial_mutes: InitialMutes,
 ) -> Result<(), String> {
     info!(
         "Starting recording with default devices, meeting: {:?}",
         meeting_name
     );
 
-    let engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
+    let _engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
 
     // Check if already recording
     let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
@@ -267,11 +360,15 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
+    // Invalidate recovery before any startup work, including failed starts.
+    let _recovery = super::incremental_saver::RECOVERY.starting().await;
+    // Drop before releasing the lifecycle lock, including validation failures.
+    let _tray_start = crate::tray::recording_starting(&app);
     let runtime_diagnostic = Span::start(Stage::RuntimeCheck);
     let runtime_result = crate::onnx_runtime::ensure_available();
     runtime_diagnostic.result(&runtime_result);
     runtime_result.map_err(|error| {
-        map_recording_start_error(&app, crate::onnx_runtime::InitializationError(error).into())
+        map_recording_start_error(crate::onnx_runtime::InitializationError(error).into())
     })?;
     // Validate that transcription models are available before starting recording
     info!("ðŸ” Validating transcription model availability before starting recording...");
@@ -297,35 +394,13 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     // Create new recording manager
     let mut manager = RecordingManager::new();
 
-    // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name, recordings_folder, per_app_enabled, per_app_targets) =
-        match super::recording_preferences::load_recording_preferences(&app).await {
-            Ok(prefs) => {
-                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}, per_app={}, targets={}",
-                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device, prefs.per_app_recording_enabled, prefs.per_app_targets.len());
-                (
-                    prefs.auto_save,
-                    prefs.preferred_mic_device,
-                    prefs.preferred_system_device,
-                    prefs.save_folder,
-                    prefs.per_app_recording_enabled,
-                    prefs.per_app_targets,
-                )
-            }
-            Err(e) => {
-                warn!("Failed to load recording preferences, using defaults: {}", e);
-                (
-                    true,
-                    None,
-                    None,
-                    super::recording_preferences::get_default_recordings_folder(),
-                    false,
-                    Vec::new(),
-                )
-            }
-        };
-    manager.set_recordings_folder(recordings_folder);
-    manager.set_per_app_config(per_app_enabled, per_app_targets);
+    let preferences = preferences_for_start(&app).await?;
+    let auto_save = preferences.auto_save;
+    let preferred_mic_name = preferences.preferred_mic_device;
+    let preferred_system_name = preferences.preferred_system_device;
+    let per_app_enabled = preferences.per_app_recording_enabled;
+    manager.set_recordings_folder(preferences.save_folder);
+    manager.set_per_app_config(per_app_enabled, preferences.per_app_targets);
 
     // ============================================================================
     // MICROPHONE DEVICE RESOLUTION: Preference â†’ Default â†’ Error
@@ -339,41 +414,17 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     let microphone_device = match preferred_mic_name {
         Some(pref_name) => {
             info!("ðŸŽ¤ Attempting to use preferred microphone: '{}'", pref_name);
-            match parse_audio_device(&pref_name) {
-                Ok(device) => {
-                    match get_device_and_config(&device).await {
-                        Ok(_) => {
-                            info!("âœ… Using preferred microphone: '{}'", device.name);
-                            Some(Arc::new(device))
-                        }
-                        Err(e) => {
-                            warn!("Preferred microphone '{}' is no longer available: {}", pref_name, e);
-                            warn!("Falling back to the current default microphone...");
-                            Some(Arc::new(default_input_device().map_err(|default_err| {
-                                format!(
-                                    "No microphone device available. Preferred device '{}' was not found, and the default microphone is unavailable: {}",
-                                    pref_name, default_err
-                                )
-                            })?))
-                        }
-                    }
-                }
+            let device = capture_device(&pref_name, DeviceType::Input)?;
+            match get_device_and_config(&device).await {
+                Ok(_) => Some(Arc::new(device)),
                 Err(e) => {
-                    warn!("âš ï¸ Preferred microphone '{}' not available: {}", pref_name, e);
-                    warn!("   Falling back to system default microphone...");
-                    match default_input_device() {
-                        Ok(device) => {
-                            info!("âœ… Using default microphone: '{}'", device.name);
-                            Some(Arc::new(device))
-                        }
-                        Err(default_err) => {
-                            error!("âŒ No microphone available (preferred and default both failed)");
-                            return Err(format!(
-                                "No microphone device available. Preferred device '{}' not found, and default microphone unavailable: {}",
-                                pref_name, default_err
-                            ));
-                        }
-                    }
+                    warn!("Preferred microphone '{}' is no longer available: {}; using default", pref_name, e);
+                    Some(Arc::new(default_input_device().map_err(|default_err| {
+                        format!(
+                            "No microphone device available. Preferred device '{}' was not found, and the default microphone is unavailable: {}",
+                            pref_name, default_err
+                        )
+                    })?))
                 }
             }
         }
@@ -416,54 +467,7 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     };
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let system_device = match preferred_system_name {
-        Some(pref_name) => {
-            info!("ðŸ”Š Attempting to use preferred system audio: '{}'", pref_name);
-            match parse_audio_device(&pref_name) {
-                Ok(device) => {
-                    match get_device_and_config(&device).await {
-                        Ok(_) => {
-                            info!("âœ… Using preferred system audio: '{}'", device.name);
-                            Some(Arc::new(device))
-                        }
-                        Err(e) => {
-                            warn!("Preferred system audio '{}' is no longer available: {}", pref_name, e);
-                            default_output_device().ok().map(Arc::new)
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!("âš ï¸ Preferred system audio '{}' not available: {}", pref_name, e);
-                    warn!("   Falling back to system default...");
-                    match default_output_device() {
-                        Ok(device) => {
-                            info!("âœ… Using default system audio: '{}'", device.name);
-                            Some(Arc::new(device))
-                        }
-                        Err(default_err) => {
-                            warn!("âš ï¸ No system audio available (preferred and default both failed): {}", default_err);
-                            warn!("   Recording will continue with microphone only");
-                            None // System audio is optional
-                        }
-                    }
-                }
-            }
-        }
-        None => {
-            info!("ðŸ”Š No system audio preference set, using system default");
-            match default_output_device() {
-                Ok(device) => {
-                    info!("âœ… Using default system audio: '{}'", device.name);
-                    Some(Arc::new(device))
-                }
-                Err(e) => {
-                    warn!("âš ï¸ No default system audio available: {}", e);
-                    warn!("   Recording will continue with microphone only");
-                    None // System audio is optional
-                }
-            }
-        }
-    };
+    let system_device = resolve_system_device(preferred_system_name.as_deref(), per_app_enabled).await?;
 
     // Always ensure a meeting name is set so incremental saver initializes
     let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
@@ -488,9 +492,9 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     #[cfg(target_os = "windows")]
     let resolved_system_device_name = system_device.as_ref().map(|device| device.name.clone());
     let transcription_receiver = track(Stage::CaptureStart, manager
-        .start_recording(microphone_device, system_device, auto_save, Some(level_sender)))
+        .start_recording_with_mutes(microphone_device, system_device, auto_save, Some(level_sender), initial_mutes))
         .await
-        .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(&app, error) })?;
+        .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(error) })?;
 
     #[cfg(target_os = "windows")]
     if !per_app_enabled {
@@ -576,17 +580,15 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     // Emit success event
     if let Err(error) = app.emit("recording-started", serde_json::json!({
         "message": "Recording started successfully with parallel processing",
+        "is_microphone_muted": initial_mutes.microphone,
+        "is_system_audio_muted": initial_mutes.system,
         "devices": ["Default Microphone", "Default System Audio"],
         "workers": 3
     })) {
         warn!("Recording started, but the recording-started event failed: {}", error);
     }
 
-    // Update tray menu to reflect recording state
-    crate::tray::update_tray_menu(&app);
-
     info!("âœ… Recording started successfully with async-first approach");
-    drop(engine_lifecycle_guard);
 
     Ok(())
 }
@@ -597,7 +599,7 @@ pub async fn start_recording_with_devices<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None).await
+    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, InitialMutes::default()).await
 }
 
 /// Start recording with specific devices and optional meeting name
@@ -606,10 +608,11 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
     meeting_name: Option<String>,
+    initial_mutes: InitialMutes,
 ) -> Result<(), String> {
     track(
         Stage::RecordingStart,
-        start_recording_with_devices_and_meeting_inner(app, mic_device_name, system_device_name, meeting_name),
+        start_recording_with_devices_and_meeting_inner(app, mic_device_name, system_device_name, meeting_name, initial_mutes),
     ).await
 }
 
@@ -618,13 +621,14 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
     meeting_name: Option<String>,
+    initial_mutes: InitialMutes,
 ) -> Result<(), String> {
     info!(
         "Starting recording with specific devices: mic={:?}, system={:?}, meeting={:?}",
         mic_device_name, system_device_name, meeting_name
     );
 
-    let engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
+    let _engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
 
     // Check if already recording
     let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
@@ -633,11 +637,13 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
+    let _recovery = super::incremental_saver::RECOVERY.starting().await;
+    let _tray_start = crate::tray::recording_starting(&app);
     let runtime_diagnostic = Span::start(Stage::RuntimeCheck);
     let runtime_result = crate::onnx_runtime::ensure_available();
     runtime_diagnostic.result(&runtime_result);
     runtime_result.map_err(|error| {
-        map_recording_start_error(&app, crate::onnx_runtime::InitializationError(error).into())
+        map_recording_start_error(crate::onnx_runtime::InitializationError(error).into())
     })?;
     // Validate that transcription models are available before starting recording
     info!("ðŸ” Validating transcription model availability before starting recording...");
@@ -657,6 +663,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     info!("âœ… Transcription model validation passed");
 
     let device_diagnostic = Span::start(Stage::DeviceResolution);
+    let preferences = preferences_for_start(&app).await?;
     // Resolve devices against the current enumeration. A syntactically valid
     // persisted name can refer to hardware that has since disconnected.
     #[cfg(target_os = "linux")]
@@ -666,8 +673,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
 
     #[cfg(not(target_os = "linux"))]
     let mic_device = if let Some(ref name) = mic_device_name {
-        let preferred = parse_audio_device(name)
-            .map_err(|e| format!("Invalid microphone device '{}': {}", name, e))?;
+        let preferred = capture_device(name, DeviceType::Input)?;
         match get_device_and_config(&preferred).await {
             Ok(_) => Some(Arc::new(preferred)),
             Err(error) => {
@@ -707,22 +713,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     };
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let system_device = if let Some(ref name) = system_device_name {
-        let preferred = parse_audio_device(name)
-            .map_err(|e| format!("Invalid system device '{}': {}", name, e))?;
-        match get_device_and_config(&preferred).await {
-            Ok(_) => Some(Arc::new(preferred)),
-            Err(error) => {
-                warn!(
-                    "Requested system device '{}' is unavailable ({}); using the current default",
-                    name, error
-                );
-                default_output_device().ok().map(Arc::new)
-            }
-        }
-    } else {
-        default_output_device().ok().map(Arc::new)
-    };
+    let system_device = resolve_system_device(system_device_name.as_deref(), preferences.per_app_recording_enabled).await?;
 
     device_diagnostic.complete();
     // Async-first approach for custom devices - no more blocking operations!
@@ -731,22 +722,11 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     // Create new recording manager
     let mut manager = RecordingManager::new();
 
-    // Load recording preferences to check auto_save setting
-    let preferences = match super::recording_preferences::load_recording_preferences(&app).await {
-        Ok(prefs) => {
-            info!("ðŸ“‹ Loaded recording preferences: auto_save={}", prefs.auto_save);
-            prefs
-        }
-        Err(e) => {
-            warn!("Failed to load recording preferences, defaulting to auto_save=true: {}", e);
-            super::recording_preferences::RecordingPreferences::default()
-        }
-    };
     let auto_save = preferences.auto_save;
     manager.set_recordings_folder(preferences.save_folder);
     manager.set_per_app_config(
         preferences.per_app_recording_enabled,
-        preferences.per_app_targets.clone(),
+        preferences.per_app_targets,
     );
 
     // Always ensure a meeting name is set so incremental saver initializes
@@ -770,9 +750,9 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     #[cfg(target_os = "windows")]
     let resolved_system_device_name = system_device.as_ref().map(|device| device.name.clone());
     let transcription_receiver = track(Stage::CaptureStart, manager
-        .start_recording(mic_device, system_device, auto_save, Some(level_sender)))
+        .start_recording_with_mutes(mic_device, system_device, auto_save, Some(level_sender), initial_mutes))
         .await
-        .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(&app, error) })?;
+        .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(error) })?;
 
     #[cfg(target_os = "windows")]
     if !preferences.per_app_recording_enabled {
@@ -856,6 +836,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     // Emit success event
     if let Err(error) = app.emit("recording-started", serde_json::json!({
         "message": "Recording started with custom devices and parallel processing",
+        "is_microphone_muted": initial_mutes.microphone,
+        "is_system_audio_muted": initial_mutes.system,
         "devices": [
             mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
             system_device_name.unwrap_or_else(|| "Default System Audio".to_string())
@@ -865,11 +847,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
         warn!("Recording started, but the recording-started event failed: {}", error);
     }
 
-    // Update tray menu to reflect recording state
-    crate::tray::update_tray_menu(&app);
-
     info!("âœ… Recording started with custom devices using async-first approach");
-    drop(engine_lifecycle_guard);
 
     Ok(())
 }
@@ -925,6 +903,11 @@ async fn stop_recording_impl<R: Runtime>(
     }
     let _stop_guard = StopGuard;
 
+    // Once taken, queued switch jobs can no longer open or publish a source.
+    let mut manager_for_cleanup = RECORDING_MANAGER.lock().unwrap().take();
+    if let Some(manager) = manager_for_cleanup.as_mut() {
+        manager.retire_streams();
+    }
     #[cfg(target_os = "windows")]
     super::windows_audio_sessions::stop_monitoring();
 
@@ -937,17 +920,13 @@ async fn stop_recording_impl<R: Runtime>(
         "recording-shutdown-progress",
         serde_json::json!({
             "stage": "stopping_audio",
+            "session_id": manager_for_cleanup.as_ref().map(|manager| manager.get_state().session_id()),
             "message": "Stopping audio capture...",
             "progress": 20
         }),
     );
 
     // Step 1: Stop audio capture immediately (no more new chunks) with proper error handling
-    let manager_for_cleanup = {
-        let mut global_manager = RECORDING_MANAGER.lock().unwrap();
-        global_manager.take()
-    };
-
     let stop_result = if let Some(mut manager) = manager_for_cleanup {
         // Use FORCE FLUSH to immediately process all accumulated audio - eliminates 30s delay!
         info!("ðŸš€ Using FORCE FLUSH to eliminate pipeline accumulation delays");
@@ -1278,10 +1257,7 @@ async fn stop_recording_impl<R: Runtime>(
                 None
             }
             Ok(Err(e)) => {
-                warn!(
-                    "âš ï¸ Error during recording cleanup (transcripts preserved): {}",
-                    e
-                );
+                warn!("Recording save failed: {e}");
                 Some(e.to_string())
             }
             Err(_) => {
@@ -1333,7 +1309,7 @@ async fn stop_recording_impl<R: Runtime>(
         serde_json::json!({
             "stage": "complete",
             "message": if audio_save_error.is_some() {
-                "Recording stopped, but audio finalization reported an error"
+                "Recording stopped, but saving reported an error"
             } else {
                 "Recording stopped successfully"
             },
@@ -1376,6 +1352,34 @@ async fn stop_recording_impl<R: Runtime>(
 
     info!("ðŸŽ‰ Recording stopped successfully with ZERO transcript chunks lost");
     Ok(StopOutcome::Completed)
+}
+
+#[cfg(test)]
+mod capture_device_tests {
+    use super::{capture_device, DeviceType};
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn chosen_apps_ignore_hidden_output_only_for_process_loopback() {
+        let hidden = Some("Not an output (input)");
+        assert!(super::resolve_system_device(hidden, true).await.unwrap().is_none());
+        assert!(super::resolve_system_device(hidden, false).await.unwrap_err().contains("output"));
+        assert!(capture_device("Not a mic (output)", DeviceType::Input).is_err());
+    }
+
+    #[test]
+    fn capture_device_requires_a_name_and_matching_source_before_resolution() {
+        for name in ["", "   ", "(input)", "  (INPUT)", "Fixture", "Fixture (output)"] {
+            assert!(capture_device(name, DeviceType::Input).unwrap_err().contains("microphone"));
+        }
+        for name in ["(output)", " (Output)", "Fixture (input)"] {
+            assert!(capture_device(name, DeviceType::Output).unwrap_err().contains("output"));
+        }
+        let mic = capture_device("USB (Input)", DeviceType::Input).unwrap();
+        assert_eq!(mic.name, "USB");
+        let out = capture_device("USB (System Audio) (output)", DeviceType::Output).unwrap();
+        assert_eq!(out.name, "USB (System Audio)");
+    }
 }
 
 #[cfg(test)]
@@ -1543,11 +1547,13 @@ pub async fn set_system_audio_muted<R: Runtime>(
 /// Get detailed recording state
 #[tauri::command]
 pub async fn get_recording_state() -> serde_json::Value {
+    let recovery_epoch = super::incremental_saver::RECOVERY.idle_epoch();
     let is_recording = IS_RECORDING.load(Ordering::SeqCst);
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
 
     if let Some(manager) = manager_guard.as_ref() {
         serde_json::json!({
+            "recovery_epoch": recovery_epoch,
             "is_recording": is_recording,
             "is_paused": manager.is_paused(),
             "is_microphone_muted": manager.get_state().is_microphone_muted(),
@@ -1560,6 +1566,7 @@ pub async fn get_recording_state() -> serde_json::Value {
         })
     } else {
         serde_json::json!({
+            "recovery_epoch": recovery_epoch,
             "is_recording": is_recording,
             "is_paused": false,
             "is_microphone_muted": false,
@@ -1655,6 +1662,9 @@ impl From<DeviceEvent> for DeviceEventResponse {
 pub struct ReconnectionStatus {
     pub is_reconnecting: bool,
     pub disconnected_device: Option<DisconnectedDeviceInfo>,
+    pub session_id: Option<u64>,
+    pub last_request_id: u64,
+    pub output_switch: Option<OutputSwitch>,
 }
 
 /// Information about a disconnected device
@@ -1689,7 +1699,9 @@ pub async fn poll_audio_device_events() -> Result<Option<DeviceEventResponse>, S
 pub async fn get_reconnection_status() -> Result<ReconnectionStatus, String> {
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
 
-    if let Some(manager) = manager_guard.as_ref() {
+    if let Some(manager) = manager_guard.as_ref().filter(|manager| {
+        manager.is_recording() && !IS_STOPPING.load(Ordering::SeqCst)
+    }) {
         let state = manager.get_state();
         let disconnected_device = state.get_disconnected_device().map(|(device, device_type)| {
             DisconnectedDeviceInfo {
@@ -1701,12 +1713,18 @@ pub async fn get_reconnection_status() -> Result<ReconnectionStatus, String> {
         Ok(ReconnectionStatus {
             is_reconnecting: manager.is_reconnecting(),
             disconnected_device,
+            session_id: Some(state.session_id()),
+            last_request_id: manager.last_device_request(),
+            output_switch: manager.output_switch(),
         })
     } else {
         // Not recording, no reconnection in progress
         Ok(ReconnectionStatus {
             is_reconnecting: false,
             disconnected_device: None,
+            session_id: None,
+            last_request_id: 0,
+            output_switch: None,
         })
     }
 }
@@ -1726,7 +1744,9 @@ pub async fn get_active_audio_output() -> Result<super::playback_monitor::AudioO
 pub async fn attempt_device_reconnect(
     device_name: String,
     device_type: String,
-) -> Result<bool, String> {
+    session_id: u64,
+    request_id: u64,
+) -> Result<ReconnectResult, String> {
     // Parse device type first
     let monitor_type = match device_type.as_str() {
         "Microphone" => DeviceMonitorType::Microphone,
@@ -1734,40 +1754,21 @@ pub async fn attempt_device_reconnect(
         _ => return Err(format!("Invalid device type: {}", device_type)),
     };
 
-    // Check if recording is active
-    {
-        let manager_guard = RECORDING_MANAGER.lock().unwrap();
-        if manager_guard.is_none() {
-            return Err("Recording not active".to_string());
-        }
-    } // Release lock
-
-    // Spawn blocking task to handle the async reconnection
+    // Check ownership *inside* the blocking job, after acquiring the manager.
+    // A request queued before Stop must never open a device in the next session.
     let result = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(async {
             let mut manager_guard = RECORDING_MANAGER.lock().unwrap();
-            if let Some(manager) = manager_guard.as_mut() {
-                manager.attempt_device_reconnect(&device_name, monitor_type).await
-            } else {
-                Err(anyhow::anyhow!("Recording not active"))
-            }
+            let manager = manager_guard.as_mut().ok_or_else(|| anyhow::anyhow!("Recording not active"))?;
+            anyhow::ensure!(manager.get_state().session_id() == session_id
+                && !IS_STOPPING.load(Ordering::SeqCst), "Recording session ended");
+            let reply = manager.attempt_device_reconnect(&device_name, monitor_type, request_id).await?;
+            anyhow::ensure!(!IS_STOPPING.load(Ordering::SeqCst), "Recording session ended");
+            Ok::<_, anyhow::Error>(reply)
         })
     })
     .await
     .map_err(|e| format!("Task join error: {}", e))?;
 
-    match result {
-        Ok(success) => {
-            if success {
-                info!("âœ… Manual reconnection successful");
-            } else {
-                warn!("âŒ Manual reconnection failed - device not available");
-            }
-            Ok(success)
-        }
-        Err(e) => {
-            error!("Manual reconnection error: {}", e);
-            Err(e.to_string())
-        }
-    }
+    result.map_err(|error| error.to_string())
 }

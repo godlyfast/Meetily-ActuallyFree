@@ -6,7 +6,7 @@
  * mount (remount with a new `key` to load different content), and every edit
  * reports both BlockNote JSON (exact) and markdown (for search, export, AI).
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Block, PartialBlock } from '@blocknote/core';
 import { GridSuggestionMenuController, SuggestionMenuController, useCreateBlockNote } from '@blocknote/react';
@@ -16,6 +16,7 @@ import { cn } from '@/lib/utils';
 import { themeInfo, useAppTheme } from '@/lib/app-theme';
 import { blocksToMarkdownSafely } from '@/lib/blocknote-markdown';
 import { BlockNoteLayerProvider, blockNoteMenus, useBlockNoteLayer } from '@/components/editor/blocknote-menus';
+import { Skeleton } from '@/components/ui/surface';
 
 /** Space between a menu and the line, and between a menu and the window's edge. */
 const MENU_GAP = 10;
@@ -79,15 +80,34 @@ export interface NotesContent {
   markdown: string;
 }
 
+/** Hand off the exact edit before conversion can race navigation or more typing. */
+export interface NotesDraft {
+  json: Block[];
+  markdown: Promise<string | undefined>;
+}
+
 export interface NotesEditorProps {
   initialBlocks?: unknown[] | null;
   initialMarkdown?: string | null;
   placeholder?: string;
   editable?: boolean;
   onChange?: (content: NotesContent) => void;
+  onDraft?: (draft: NotesDraft) => void;
+  onLoadError?: () => void;
   className?: string;
   /** Called once the initial content is in the editor. */
   onReady?: () => void;
+}
+
+// PartialBlock permits omitted types (legacy paragraphs). A scalar or an
+// unrecognized object, however, can otherwise silently render as a blank line.
+function isBlockList(value: unknown): value is PartialBlock[] {
+  return Array.isArray(value) && value.every(block =>
+    block && typeof block === 'object' &&
+    (typeof block.type === 'string' || block.content != null) &&
+    (block.content == null || typeof block.content === 'string' ||
+      Array.isArray(block.content) || block.content.type === 'tableContent') &&
+    (block.children == null || isBlockList(block.children)));
 }
 
 export function NotesEditor({
@@ -96,6 +116,8 @@ export function NotesEditor({
   placeholder = 'Write your notes…',
   editable = true,
   onChange,
+  onDraft,
+  onLoadError,
   className,
   onReady,
 }: NotesEditorProps) {
@@ -103,32 +125,53 @@ export function NotesEditor({
   const dark = themeInfo(theme).dark;
   const menuLayer = useBlockNoteLayer(dark);
   const loaded = useRef(false);
+  const [loadingDraft, setLoadingDraft] = useState(!!onDraft);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
   const editor = useCreateBlockNote({
-    initialContent: initialBlocks && initialBlocks.length > 0 ? (initialBlocks as PartialBlock[]) : undefined,
+    // For saved notes, decode below so BlockNote rejecting a block can fall
+    // back to Markdown or show Retry rather than throwing during render.
+    initialContent: !onLoadError && initialBlocks?.length ? (initialBlocks as PartialBlock[]) : undefined,
     placeholders: { emptyDocument: placeholder, default: "Type '/' for headings, lists, and checklists" },
   });
 
-  // Markdown-only content is parsed after the editor exists.
+  // Draft editors remain hidden while importing either representation.
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      if (!(initialBlocks && initialBlocks.length > 0) && initialMarkdown?.trim()) {
+      let hasBlocks = !!initialBlocks?.length;
+      if (onLoadError && initialBlocks != null) {
+        try {
+          if (!isBlockList(initialBlocks)) throw new Error('Unreadable note blocks');
+          if (hasBlocks) editor.replaceBlocks(editor.document, initialBlocks);
+        } catch {
+          if (!initialMarkdown?.trim()) return onLoadError();
+          hasBlocks = false;
+        }
+      }
+      if (!hasBlocks && initialMarkdown?.trim()) {
         try {
           const blocks = await editor.tryParseMarkdownToBlocks(initialMarkdown);
-          if (!cancelled) editor.replaceBlocks(editor.document, blocks);
+          if (cancelled) return;
+          if (!blocks.length && onLoadError) return onLoadError();
+          editor.replaceBlocks(editor.document, blocks);
         } catch (error) {
+          if (cancelled) return;
+          if (onLoadError) return onLoadError();
           console.error('Could not read notes as markdown', error);
         }
       }
-      // Let the replace settle before edits count as changes.
-      window.setTimeout(() => {
+      const ready = () => {
         if (cancelled) return;
         loaded.current = true;
+        setLoadingDraft(false);
         onReady?.();
-      }, 60);
+      };
+      // The draft editor mounts only after replaceBlocks, so the very first
+      // visible keystroke counts. Existing onChange callers mount immediately.
+      if (onDraft) ready();
+      else window.setTimeout(ready, 60);
     };
     void load();
     return () => {
@@ -138,18 +181,26 @@ export function NotesEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor]);
 
-  // If converting to markdown ever fails, keep the last good markdown rather
-  // than saving an empty one next to the (still correct) blocks.
+  // Only the original onChange contract uses the previous Markdown as fallback.
+  // Drafts must be self-contained, including when a user deletes everything.
   const lastMarkdown = useRef(initialMarkdown ?? '');
   useEffect(() => {
     return editor.onChange(async () => {
-      if (!loaded.current || !onChangeRef.current) return;
+      if (!loaded.current || (onDraft && !editable)) return;
+      if (onDraft) {
+        const json = editor.document;
+        const markdown = blocksToMarkdownSafely(editor, json, { source: 'notes-editor' }).then(result => result.markdown);
+        onDraft({ json, markdown });
+        return;
+      }
+      if (!onChangeRef.current) return;
       const result = await blocksToMarkdownSafely(editor, editor.document, { source: 'notes-editor', fallbackMarkdown: lastMarkdown.current });
       if (result.ok && result.markdown !== undefined) lastMarkdown.current = result.markdown;
       onChangeRef.current?.({ json: editor.document, markdown: result.markdown ?? lastMarkdown.current });
     });
-  }, [editor]);
+  }, [editor, onDraft, editable]);
 
+  if (loadingDraft) return <Skeleton className="h-16 w-full" />;
   return (
     <div className={cn('af-notes-editor', className)}>
       <BlockNoteLayerProvider value={menuLayer}>

@@ -16,6 +16,11 @@ use super::recording_state::{AudioChunk, AudioError, DeviceType, RecordingState}
 static CLEANUP: once_cell::sync::Lazy<NativeCleanup> =
     once_cell::sync::Lazy::new(NativeCleanup::default);
 
+// Starting refuses while any cleanup runs, so tests that start or close
+// streams take turns instead of tripping over each other's cleanup.
+#[cfg(test)]
+pub(super) static TEST_STREAMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Frame {
     samples: Vec<f32>,
     end: f64,
@@ -80,6 +85,18 @@ impl LinuxStream {
             self.stop.store(true, Ordering::Release);
         }
         result
+    }
+
+    /// A started stream without native capture. `close` runs when it stops.
+    #[cfg(test)]
+    pub(super) async fn synthetic(close: impl FnOnce() -> Result<()> + Send + 'static) -> Self {
+        Self::start_with_worker(move |stop, finish, ready| {
+            let _ = ready.send(Ok(()));
+            while !stop.load(Ordering::Acquire) && !finish.load(Ordering::Acquire) {
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            close()
+        }).await.unwrap()
     }
 
     fn join(&mut self) -> Result<()> {
@@ -367,6 +384,7 @@ mod tests {
 
     #[tokio::test]
     async fn abandoning_linux_start_cancels_and_joins_pending_worker() {
+        let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (entered, wait) = oneshot::channel();
         let exited = Arc::new(AtomicBool::new(false));
         let worker_exited = exited.clone();

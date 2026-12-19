@@ -21,6 +21,7 @@ import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptVie
 import { MeetingHeader } from '@/components/meeting/MeetingHeader';
 import { MeetingDocument } from '@/components/meeting/MeetingDocument';
 import { AudioPlayerBar } from '@/components/meeting/AudioPlayerBar';
+import { SpeakerLineReview, reviewSpeakerAfterEdit } from '@/components/meeting/SpeakerLineReview';
 import { PersonCard, type PersonCardTarget } from '@/components/people/PersonCard';
 import { SpeakerIdentityDialog } from '@/components/people/SpeakerIdentityDialog';
 import { useMeetingData } from '@/hooks/meeting-details/useMeetingData';
@@ -32,12 +33,11 @@ import { PLAYBACK_RATES, SLOW_PLAYBACK_RATES, useMeetingAudio } from '@/hooks/us
 import { useWaveform } from '@/hooks/useWaveform';
 import { useLabs } from '@/hooks/useLabs';
 import { cleanTranscriptText } from '@/lib/labs';
-import { useUserName } from '@/hooks/useUserName';
 import { announceChange, getMeetingGroup, setMeetingGroup } from '@/lib/workspace-api';
-import { deleteMeetings, renameMeeting } from '@/lib/meeting-actions';
+import { renameMeeting } from '@/lib/meeting-actions';
 import { displayTitle } from '@/lib/meeting-titles';
 import { cn } from '@/lib/utils';
-import { displaySpeaker, meetingSpeakerRoster, speakerColorIndexMap, speakerKey } from '@/utils/speakerUtils';
+import { meetingSpeakerRoster, savedSpeakerLabels, speakerColorIndexMap, speakerKey } from '@/utils/speakerUtils';
 
 // Page remounts join the same backend-start attempt. Only accepted attempts are
 // persisted in sessionStorage below; failed preflight attempts remain retryable.
@@ -54,7 +54,6 @@ function clampDocumentWidth(width: number, frame: number) {
 export default function PageContent({
   meeting,
   summaryData,
-  summaryUserEdited = false,
   isPostCallRecording = false,
   shouldAutoGenerate = false,
   onAutoGenerateComplete,
@@ -72,11 +71,10 @@ export default function PageContent({
 }: {
   meeting: MeetingMetadata & { transcripts: Transcript[] };
   summaryData: Summary | null;
-  summaryUserEdited?: boolean;
   isPostCallRecording?: boolean;
   shouldAutoGenerate?: boolean;
   onAutoGenerateComplete?: () => void;
-  onSummaryReady?: (summary: Summary) => void;
+  onSummaryReady?: (summary: Summary | null, canAutoGenerate?: boolean) => void;
   onMeetingUpdated?: () => Promise<void>;
   onRefetchTranscripts?: () => Promise<void>;
   segments?: TranscriptSegmentData[];
@@ -91,7 +89,6 @@ export default function PageContent({
   const { setCurrentMeeting } = useSidebar();
   const { modelConfig, setModelConfig } = useConfig();
   const { people } = useWorkspace();
-  const userName = useUserName();
 
   const [templateEditorOpen, setTemplateEditorOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -104,6 +101,21 @@ export default function PageContent({
   const [groupId, setGroupId] = useState<string | null>(null);
   const [follow, setFollow] = useState(true);
   const [cardTarget, setCardTarget] = useState<PersonCardTarget | null>(null);
+  const [review, setReview] = useState<{ speaker: string; previousLabel?: string; initialSpeaker: string; meetingId: string; anchor: HTMLElement } | null>(null);
+  const cardAnchor = useRef<HTMLElement | null>(null);
+  const transcriptPane = useRef<HTMLElement>(null);
+  const openSpeaker = (speaker: string, segmentId: string, anchor: HTMLElement) => {
+    cardAnchor.current = anchor;
+    setCardTarget({ speaker, segmentId, rect: anchor.getBoundingClientRect() });
+  };
+  const clearReview = () => {
+    setReview(null);
+    requestAnimationFrame(() => {
+      const anchor = review?.anchor;
+      (anchor?.isConnected ? anchor : transcriptPane.current)?.focus({ preventScroll: true });
+    });
+  };
+  useEffect(() => setReview(null), [meeting.id, focusTranscriptId, focusTime]);
   const [identity, setIdentity] = useState<{ speaker: string; transcriptId: string | null } | null>(null);
   const [regenerateRequest, setRegenerateRequest] = useState<{ open: boolean; context: string; reason?: string } | null>(null);
 
@@ -181,9 +193,9 @@ export default function PageContent({
 
   // ---- Summary state ---------------------------------------------------------
   const setAiSummary = useCallback(
-    (summary: Summary | null) => {
+    (summary: Summary | null, canAutoGenerate?: boolean) => {
       meetingData.setAiSummary(summary);
-      if (summary && onSummaryReady) onSummaryReady(summary);
+      onSummaryReady?.(summary, canAutoGenerate);
     },
     [meetingData.setAiSummary, onSummaryReady],
   );
@@ -261,10 +273,8 @@ export default function PageContent({
         } finally {
           if (autoSummaryInFlight.get(meeting.id) === attempt) autoSummaryInFlight.delete(meeting.id);
         }
-        if (accepted) {
-          sessionStorage.setItem(key, 'started');
-          onAutoGenerateComplete?.();
-        }
+        if (accepted) sessionStorage.setItem(key, 'started');
+        onAutoGenerateComplete?.();
         return;
       }
       await summaryGeneration.handleGenerateSummary('');
@@ -322,7 +332,7 @@ export default function PageContent({
   }, [focusTranscriptId, focusTime, transcriptSegments]);
   const focusAttempts = useRef(0);
   useEffect(() => {
-    if (!onLoadMore || (!focusTranscriptId && focusTime == null)) return;
+    if (review || !onLoadMore || (!focusTranscriptId && focusTime == null)) return;
     const last = transcriptSegments[transcriptSegments.length - 1];
     const present = focusTranscriptId
       ? transcriptSegments.some((segment) => segment.id === focusTranscriptId)
@@ -330,7 +340,7 @@ export default function PageContent({
     if (present || !hasMore || isLoadingMore || focusAttempts.current > 40) return;
     focusAttempts.current += 1;
     onLoadMore();
-  }, [focusTranscriptId, focusTime, transcriptSegments, hasMore, isLoadingMore, onLoadMore]);
+  }, [review, focusTranscriptId, focusTime, transcriptSegments, hasMore, isLoadingMore, onLoadMore]);
 
   const focusedAudio = useRef(false);
   useEffect(() => {
@@ -340,8 +350,11 @@ export default function PageContent({
   }, [focusTime, audio]);
 
   const refreshAfterSpeakerChange = useCallback(
-    async (rename?: { from: string; to: string; removedName: boolean }) => {
+    async (rename?: { from: string; to: string; removedName: boolean; scope?: 'all' | 'line' }) => {
       await onRefetchTranscripts?.();
+      if (rename) setReview(current => current && current.meetingId === meeting.id
+        ? { ...current, ...reviewSpeakerAfterEdit(current, rename) }
+        : current);
       announceChange('people');
       if (rename && meetingData.aiSummary) {
         setRegenerateRequest({
@@ -353,13 +366,14 @@ export default function PageContent({
         });
       }
     },
-    [onRefetchTranscripts, meetingData.aiSummary],
+    [onRefetchTranscripts, meetingData.aiSummary, meeting.id],
   );
 
   const mergeSpeakers = async (source: string, target: string) => {
     try {
-      await invoke('rename_meeting_speaker', { meetingId: meeting.id, from: source, to: target });
-      toast.success(`Merged ${displaySpeaker(source, userName)} into ${displaySpeaker(target, userName)}`);
+      const result = await invoke<{ count: number }>('rename_meeting_speaker', { meetingId: meeting.id, from: source, to: target });
+      if (!result.count) throw new Error('No matching lines remain.');
+      toast.success(`Merged “${source}” into “${target}” on ${result.count} ${result.count === 1 ? 'line' : 'lines'}`);
       await refreshAfterSpeakerChange({ from: source, to: target, removedName: false });
     } catch (error) {
       toast.error('Could not merge the speakers', { description: error instanceof Error ? error.message : String(error) });
@@ -368,7 +382,8 @@ export default function PageContent({
 
   const markMe = async (speaker: string) => {
     try {
-      await invoke('rename_meeting_speaker', { meetingId: meeting.id, from: speaker, to: 'You' });
+      const result = await invoke<{ count: number }>('rename_meeting_speaker', { meetingId: meeting.id, from: speaker, to: 'You' });
+      if (!result.count) throw new Error('No matching lines remain.');
       toast.success(`${speaker} is now you`);
       await refreshAfterSpeakerChange({ from: speaker, to: 'You', removedName: false });
     } catch (error) {
@@ -413,15 +428,12 @@ export default function PageContent({
           return ok;
         }}
         people={speakers.map((speaker) => speaker.label)}
-        onPersonClick={(label, anchor) => setCardTarget({ speaker: label, segmentId: '', rect: anchor.getBoundingClientRect() })}
+        onPersonClick={(label, anchor) => openSpeaker(label, '', anchor)}
         onExport={() => setExportOpen(true)}
         onCopyTranscript={copyOperations.handleCopyTranscript}
         onCopySummary={copyOperations.handleCopySummary}
         hasSummary={!!meetingData.aiSummary}
         onOpenFolder={meetingOperations.handleOpenMeetingFolder}
-        onDelete={async () => {
-          await deleteMeetings([meeting.id]);
-        }}
         onTranscriptChanged={() => refreshAfterSpeakerChange()}
       />
 
@@ -429,8 +441,9 @@ export default function PageContent({
         ref={frameRef}
         className={cn('flex min-h-0 min-w-0 flex-1 overflow-hidden', stacked ? 'flex-col' : 'flex-row', draggingSplit && 'select-none')}
       >
-        <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Transcript">
-          <div className="min-h-0 flex-1">
+        <section ref={transcriptPane} tabIndex={-1} className="relative flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Transcript">
+          {/* Keep the normal virtualizer and its scroll position while reviewing. */}
+          <div className={review ? 'invisible absolute inset-0' : 'min-h-0 flex-1'}>
             <VirtualizedTranscriptView
               segments={transcriptSegments}
               disableAutoScroll
@@ -438,21 +451,38 @@ export default function PageContent({
               isLoadingMore={isLoadingMore}
               totalCount={totalCount}
               loadedCount={loadedCount}
-              onLoadMore={onLoadMore}
+              onLoadMore={review ? undefined : onLoadMore}
               playbackTime={audio.status === 'ready' && (audio.playing || audio.currentTime > 0) ? audio.currentTime : null}
-              followPlayback={follow && audio.playing}
+              followPlayback={!review && follow && audio.playing}
               onSeek={audio.status === 'ready' ? (seconds) => audio.seek(seconds, true) : undefined}
               highlightSegmentId={focusLineId}
-              onSpeakerClick={(speaker, segmentId, anchor) => setCardTarget({ speaker, segmentId, rect: anchor.getBoundingClientRect() })}
+              onSpeakerClick={openSpeaker}
               emptyState={<p className="mt-16 text-center text-sm text-af-text-3">This meeting has no transcript.</p>}
               textMode={labs.cleanTranscript ? textMode : 'tidy'}
               colorIndices={colorIndices}
             />
           </div>
+          {review && review.meetingId === meeting.id && (
+            <div className="min-h-0 flex-1">
+              <SpeakerLineReview
+                key={`${review.meetingId}:${review.initialSpeaker}`}
+                meeting={meeting}
+                speaker={review.speaker}
+                previousLabel={review.previousLabel}
+                onShowRemaining={speaker => setReview({ ...review, initialSpeaker: speaker, speaker, previousLabel: undefined })}
+                onPlay={audio.status === 'ready' ? seconds => audio.seek(seconds, true) : undefined}
+                onIdentify={speaker => setIdentity({ speaker, transcriptId: null })}
+                onClear={clearReview}
+                onSpeakerClick={openSpeaker}
+                textMode={labs.cleanTranscript ? textMode : 'tidy'}
+                colorIndices={colorIndices}
+              />
+            </div>
+          )}
           <AudioPlayerBar
             audio={audio}
             follow={follow}
-            onFollowChange={setFollow}
+            onFollowChange={review ? undefined : setFollow}
             waveform={labs.transcriptScrubbing ? waveform : null}
             rates={labs.transcriptScrubbing ? SLOW_PLAYBACK_RATES : PLAYBACK_RATES}
             textMode={labs.cleanTranscript ? textMode : undefined}
@@ -495,16 +525,26 @@ export default function PageContent({
           <MeetingDocument
             meetingId={meeting.id}
             aiSummary={meetingData.aiSummary}
-            summaryUserEdited={summaryUserEdited}
+            actionSource={summaryGeneration.actionSource}
+            summaryUserEdited={summaryGeneration.userEdited}
+            onSummaryEdited={() => summaryGeneration.setUserEdited(true)}
+            statusUnavailable={summaryGeneration.statusUnavailable}
+            onRetryStatus={summaryGeneration.retryStatus}
             onSummaryChange={handleSummaryChange}
             summaryStatus={summaryGeneration.summaryStatus}
             summaryError={summaryGeneration.summaryError}
             statusMessage={summaryGeneration.getSummaryStatusMessage}
-            onGenerate={() => void summaryGeneration.handleGenerateSummary('')}
+            onGenerate={() => {
+              onAutoGenerateComplete?.();
+              void summaryGeneration.handleGenerateSummary('');
+            }}
             onRegenerate={async (instructions) => {
               await summaryGeneration.handleRegenerateSummary(instructions);
             }}
-            onStop={summaryGeneration.handleStopGeneration}
+            onStop={() => {
+              onAutoGenerateComplete?.();
+              void summaryGeneration.handleStopGeneration();
+            }}
             hasTranscript={hasTranscript}
             transcript={transcriptSegments}
             onSeek={(seconds) => audio.seek(seconds, true)}
@@ -524,11 +564,14 @@ export default function PageContent({
       <PersonCard
         target={cardTarget}
         onClose={() => setCardTarget(null)}
+        onShowLines={speaker => {
+          if (cardAnchor.current) setReview({ speaker, initialSpeaker: speaker, meetingId: meeting.id, anchor: cardAnchor.current });
+        }}
         lineCount={cardTarget ? speakers.find(({ label }) => speakerKey(label) === speakerKey(cardTarget.speaker))?.count
           ?? meeting.speaker_label_counts.find(({ label }) => label === cardTarget.speaker)?.count : undefined}
         onIdentify={(speaker, segmentId) => setIdentity({ speaker, transcriptId: segmentId || null })}
         onMerge={(speaker) => setIdentity({ speaker, transcriptId: null })}
-        onMarkMe={markMe}
+        onMarkMe={cardTarget && savedSpeakerLabels(meeting.speaker_label_counts, cardTarget.speaker).length > 1 ? undefined : markMe}
         colorIndex={cardTarget ? colorIndexOf(cardTarget.speaker) : undefined}
         meetingId={meeting.id}
       />
@@ -536,6 +579,8 @@ export default function PageContent({
         open={identity !== null}
         onOpenChange={(open) => !open && setIdentity(null)}
         speaker={identity?.speaker ?? null}
+        preferredComponent={review?.speaker}
+        labelCounts={meeting.speaker_label_counts}
         transcriptId={identity?.transcriptId}
         meetingId={meeting.id}
         speakers={speakers.map((speaker) => speaker.label)}

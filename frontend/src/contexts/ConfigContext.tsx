@@ -7,6 +7,8 @@ import { configService, ModelConfig } from '@/services/configService';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import Analytics from '@/lib/analytics';
+import { RecordingStatus, useRecordingState } from './RecordingStateContext';
+import { useLiveDeviceSwitch } from '@/hooks/useLiveDeviceSwitch';
 
 export interface OllamaModel {
   name: string;
@@ -42,7 +44,7 @@ export interface NotificationSettings {
   };
 }
 
-interface ConfigContextType {
+interface ConfigContextType extends ReturnType<typeof useLiveDeviceSwitch> {
   // Model configuration
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
@@ -53,11 +55,13 @@ interface ConfigContextType {
 
   // Device configuration
   selectedDevices: SelectedDevices;
-  setSelectedDevices: (devices: SelectedDevices) => void;
 
   // Language preference
   selectedLanguage: string;
-  setSelectedLanguage: (lang: string) => void;
+  setSelectedLanguage: (lang: string) => Promise<void>;
+  languageLocked: boolean;
+  languageSyncing: boolean;
+  ensureLanguageReady: () => Promise<void>;
 
   // UI preferences
   showConfidenceIndicator: boolean;
@@ -129,26 +133,28 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [error, setError] = useState<string>('');
 
-  // Device configuration state
-  const [selectedDevices, setSelectedDevices] = useState<SelectedDevices>({
-    micDevice: null,
-    systemDevice: null
-  });
+  // Only an absent lane may be hydrated. A deliberate default is null, even
+  // while its preference write is pending or if that write fails.
+  const [devices, setDevices] = useState<Partial<SelectedDevices>>({});
+  const selectedDevices = useMemo<SelectedDevices>(() => ({
+    micDevice: devices.micDevice ?? null,
+    systemDevice: devices.systemDevice ?? null,
+  }), [devices]);
 
-  // Language preference: saved choice wins; otherwise English if the OS is
-  // English, auto-detect for any other system language.
-  const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
-    if (typeof window === 'undefined') return 'en';
-    const saved = localStorage.getItem('primaryLanguage');
-    if (saved) return saved;
-    try {
-      const locale = (navigator.language || (navigator as any).userLanguage || 'en').toLowerCase();
-      const primary = locale.split(/[-_]/)[0] || 'en';
-      return primary === 'en' ? 'en' : 'auto';
-    } catch {
-      return 'en';
-    }
-  });
+  const [selectedLanguage, setSelectedLanguage] = useState(() =>
+    typeof window === 'undefined' ? 'auto' : localStorage.getItem('primaryLanguage') || 'auto'
+  );
+  const { isRecording, isPaused, status } = useRecordingState();
+  const { outputSwitch, selectDevice, retireDeviceSwitches } = useLiveDeviceSwitch(
+    isRecording && status === RecordingStatus.RECORDING, setDevices,
+  );
+  // Native Whisper reads the preference per chunk, including the final drain.
+  const languageLocked = isRecording || isPaused ||
+    ![RecordingStatus.IDLE, RecordingStatus.COMPLETED, RecordingStatus.ERROR].includes(status);
+  const [languageSyncing, setLanguageSyncing] = useState(false);
+  const languageSync = useRef<Promise<void> | null>(null);
+  const languageReady = useRef(false);
+  const savedLanguage = useRef(selectedLanguage);
 
   // UI preferences state
   const [showConfidenceIndicator, setShowConfidenceIndicator] = useState<boolean>(() => {
@@ -217,18 +223,47 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     return () => { disposed = true; void stop.then(unlisten => unlisten()).catch(console.error); };
   }, []);
 
-  // Sync language preference to Rust on mount (fixes startup desync bug)
+  // Share the pending write with Start. A failed mount sync must be retried
+  // before capture, even when the user never visits Settings.
+  const syncLanguage = useCallback((language: string, persist: boolean) => {
+    setLanguageSyncing(true);
+    languageReady.current = false;
+    const pending = invoke<void>('set_language_preference', { language })
+      .then(async () => {
+        if (persist) {
+          try {
+            localStorage.setItem('primaryLanguage', language);
+          } catch (error) {
+            // Keep Start behind the rollback. If it too fails, the next
+            // Whisper start must reapply the last durable choice.
+            await invoke('set_language_preference', { language: savedLanguage.current });
+            languageReady.current = true;
+            throw error;
+          }
+          savedLanguage.current = language;
+          setSelectedLanguage(language);
+        }
+        languageReady.current = true;
+      })
+      .finally(() => {
+        languageSync.current = null;
+        setLanguageSyncing(false);
+      });
+    languageSync.current = pending;
+    return pending;
+  }, []);
+
+  const ensureLanguageReady = useCallback(() => {
+    if (languageSync.current) return languageSync.current;
+    if (languageReady.current) return Promise.resolve();
+    return syncLanguage(savedLanguage.current, false);
+  }, [syncLanguage]);
+
   useEffect(() => {
-    if (selectedLanguage) {
-      invoke('set_language_preference', { language: selectedLanguage })
-        .then(() => {
-          console.log('[ConfigContext] Synced language preference to Rust on startup:', selectedLanguage);
-        })
-        .catch(err => {
-          console.error('[ConfigContext] Failed to sync language preference to Rust on startup:', err);
-        });
+    if (!languageLocked) {
+      void ensureLanguageReady().catch(err => console.error('Whisper language sync failed:', err));
     }
-  }, []); 
+  }, [ensureLanguageReady, languageLocked]);
 
   // Load model configuration on mount
   useEffect(() => {
@@ -355,10 +390,13 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       try {
         const prefs = await configService.getRecordingPreferences();
         if (prefs && (prefs.preferred_mic_device || prefs.preferred_system_device)) {
-          setSelectedDevices({
+          // A recovered live switch can commit while this mount read is in
+          // flight. Hydrate the other lane without undoing that choice.
+          setDevices(current => ({
             micDevice: prefs.preferred_mic_device,
-            systemDevice: prefs.preferred_system_device
-          });
+            systemDevice: prefs.preferred_system_device,
+            ...current,
+          }));
           console.log('Loaded device preferences:', prefs);
         }
       } catch (error) {
@@ -472,17 +510,12 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
-  // Wrapper for setSelectedLanguage that persists to localStorage and syncs to Rust
-  const handleSetSelectedLanguage = useCallback((lang: string) => {
-    setSelectedLanguage(lang);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('primaryLanguage', lang);
+  const handleSetSelectedLanguage = useCallback(async (lang: string) => {
+    if (languageLocked || languageSync.current) {
+      throw new Error('Wait until recording and language setup have finished.');
     }
-    // Sync with Rust in-memory state for live recording
-    invoke('set_language_preference', { language: lang }).catch(err =>
-      console.error('Failed to sync language preference to Rust:', err)
-    );
-  }, []);
+    await syncLanguage(lang, true);
+  }, [languageLocked, syncLanguage]);
 
   const value: ConfigContextType = useMemo(() => ({
     modelConfig,
@@ -494,9 +527,14 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     transcriptModelConfig,
     setTranscriptModelConfig,
     selectedDevices,
-    setSelectedDevices,
+    outputSwitch,
+    selectDevice,
+    retireDeviceSwitches,
     selectedLanguage,
     setSelectedLanguage: handleSetSelectedLanguage,
+    languageLocked,
+    languageSyncing,
+    ensureLanguageReady,
     showConfidenceIndicator,
     toggleConfidenceIndicator,
     models,
@@ -516,8 +554,14 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     updateProviderApiKey,
     transcriptModelConfig,
     selectedDevices,
+    outputSwitch,
+    selectDevice,
+    retireDeviceSwitches,
     selectedLanguage,
     handleSetSelectedLanguage,
+    languageLocked,
+    languageSyncing,
+    ensureLanguageReady,
     showConfidenceIndicator,
     toggleConfidenceIndicator,
     models,

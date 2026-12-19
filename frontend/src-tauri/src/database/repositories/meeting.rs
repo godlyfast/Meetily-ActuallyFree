@@ -7,6 +7,11 @@ use tracing::{error, info};
 
 pub struct MeetingsRepository;
 
+#[derive(sqlx::FromRow)]
+pub struct DeletedMeeting {
+    pub summary_process_id: Option<String>,
+}
+
 impl MeetingsRepository {
     pub async fn get_meetings(pool: &SqlitePool) -> Result<Vec<MeetingModel>, sqlx::Error> {
         let meetings = sqlx::query_as::<_, MeetingModel>(
@@ -19,36 +24,25 @@ impl MeetingsRepository {
         Ok(meetings)
     }
 
-    pub async fn delete_meeting(pool: &SqlitePool, meeting_id: &str) -> Result<bool, SqlxError> {
+    pub async fn delete_meeting(
+        pool: &SqlitePool,
+        meeting_id: &str,
+    ) -> Result<Option<DeletedMeeting>, SqlxError> {
         if meeting_id.trim().is_empty() {
             return Err(SqlxError::Protocol(
                 "meeting_id cannot be empty".to_string(),
             ));
         }
 
-        let mut conn = pool.acquire().await?;
-        let mut transaction = conn.begin().await?;
-
-        match delete_meeting_with_transaction(&mut transaction, meeting_id).await {
-            Ok(success) => {
-                if success {
-                    transaction.commit().await?;
-                    info!(
-                        "Successfully deleted meeting {} and all associated data",
-                        meeting_id
-                    );
-                    Ok(true)
-                } else {
-                    transaction.rollback().await?;
-                    Ok(false)
-                }
-            }
-            Err(e) => {
-                let _ = transaction.rollback().await;
-                error!("Failed to delete meeting {}: {}", meeting_id, e);
-                Err(e)
-            }
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let deleted = delete_meeting_with_transaction(&mut transaction, meeting_id).await?;
+        if deleted.is_some() {
+            transaction.commit().await?;
+            info!("Successfully deleted meeting {} and all associated data", meeting_id);
+        } else {
+            transaction.rollback().await?;
         }
+        Ok(deleted)
     }
 
     pub async fn get_meeting(
@@ -151,6 +145,7 @@ impl MeetingsRepository {
         meeting_id: &str,
         limit: i64,
         offset: i64,
+        speaker_labels: Option<&[String]>,
     ) -> Result<(Vec<Transcript>, i64), SqlxError> {
         if meeting_id.trim().is_empty() {
             return Err(SqlxError::Protocol(
@@ -158,28 +153,30 @@ impl MeetingsRepository {
             ));
         }
 
-        // Get total count of transcripts for this meeting
-        let total: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM transcripts WHERE meeting_id = ?"
-        )
-        .bind(meeting_id)
-        .fetch_one(pool)
-        .await?;
-
-        // Get paginated transcripts ordered by audio_start_time
-        let transcripts = sqlx::query_as::<_, Transcript>(
-            "SELECT * FROM transcripts
-             WHERE meeting_id = ?
-             ORDER BY audio_start_time ASC
-             LIMIT ? OFFSET ?"
-        )
-        .bind(meeting_id)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?;
-
-        Ok((transcripts, total.0))
+        // The roster resolves components to exact stored labels, including overlaps.
+        // NULL means all lines; an empty list must never expose the full transcript.
+        let labels = speaker_labels.map(|values| serde_json::json!(values).to_string());
+        let selection = "FROM transcripts WHERE meeting_id = ?1
+            AND (?2 IS NULL OR speaker IN (SELECT value FROM json_each(?2)))";
+        let mut tx = pool.begin().await?;
+        let total = sqlx::query_scalar(&format!("SELECT COUNT(*) {selection}"))
+            .bind(meeting_id)
+            .bind(labels.as_deref())
+            .fetch_one(&mut *tx)
+            .await?;
+        // transcripts.id is a random TEXT key. For untimed or simultaneous
+        // rows, retain SQLite's insertion order across normal and review pages.
+        let transcripts = sqlx::query_as(&format!(
+            "SELECT * {selection} ORDER BY audio_start_time, rowid LIMIT ?3 OFFSET ?4"
+        ))
+            .bind(meeting_id)
+            .bind(labels.as_deref())
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((transcripts, total))
     }
 
     pub async fn repair_recording_start(
@@ -268,30 +265,27 @@ impl MeetingsRepository {
     /// Generated titles never acquire ownership of a manual title. The SQL
     /// predicate, rather than an earlier read, arbitrates concurrent renames.
     pub async fn update_generated_meeting_title(
-        pool: &SqlitePool,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         meeting_id: &str,
         new_title: &str,
     ) -> Result<bool, SqlxError> {
         if new_title.trim().is_empty() { return Ok(false); }
-        let mut transaction = pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE meetings SET title = ?, updated_at = ? WHERE id = ? AND title_is_manual = 0",
         )
         .bind(new_title.trim())
         .bind(Utc::now())
         .bind(meeting_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
         if updated.rows_affected() == 0 {
-            transaction.rollback().await?;
             return Ok(false);
         }
         // Keep the legacy chunk display name synchronized in the same commit.
         // Recording folder paths, transcript text and timing are not renamed.
         sqlx::query("UPDATE transcript_chunks SET meeting_name = ? WHERE meeting_id = ?")
             .bind(new_title.trim()).bind(meeting_id)
-            .execute(&mut *transaction).await?;
-        transaction.commit().await?;
+            .execute(&mut **transaction).await?;
         Ok(true)
     }
 }
@@ -335,6 +329,9 @@ mod tests {
                 meeting_id TEXT NOT NULL,
                 transcript TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
+                summary TEXT,
+                action_items TEXT,
+                key_points TEXT,
                 audio_start_time REAL,
                 audio_end_time REAL,
                 duration REAL,
@@ -367,6 +364,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speaker_pages_filter_before_paging() {
+        let pool = test_pool().await;
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<201)
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,audio_end_time,speaker)
+             SELECT printf('%03d',i), 'm', 'original', 'wall', 1.25, 2.75,
+                CASE WHEN i<=100 THEN 'Speaker 20' WHEN i=201 THEN 'C++ + Speaker 2'
+                 ELSE 'Speaker 2' END FROM n ORDER BY i",
+        ).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts(id,meeting_id,transcript,timestamp,speaker)
+                     VALUES ('other','other','','','Speaker 2')")
+            .execute(&pool).await.unwrap();
+        let labels = ["Speaker 2".to_string(), "C++ + Speaker 2".to_string()];
+        let page = |offset, filter| MeetingsRepository::get_meeting_transcripts_paginated(
+            &pool, "m", 100, offset, filter,
+        );
+        let (first, total) = page(0, Some(&labels)).await.unwrap();
+        assert_eq!((total, first.len()), (101, 100));
+        assert_eq!(first[0].id, "101");
+        assert_eq!(first[99].id, "200");
+        let (last, total) = page(100, Some(&labels)).await.unwrap();
+        assert_eq!((total, last.len()), (101, 1));
+        let row = &last[0];
+        assert_eq!(row.id, "201");
+        assert_eq!(row.speaker.as_deref(), Some("C++ + Speaker 2"));
+        assert_eq!(row.transcript, "original");
+        assert_eq!(row.timestamp, "wall");
+        assert_eq!((row.audio_start_time, row.audio_end_time), (Some(1.25), Some(2.75)));
+        assert_eq!(page(0, Some(&[])).await.unwrap().1, 0);
+        assert_eq!(page(0, None).await.unwrap().1, 201);
+    }
+
+    #[tokio::test]
+    async fn transcript_pages_keep_insertion_order_for_missing_and_equal_times() {
+        let pool = test_pool().await;
+        let rows = [
+            ("ee151111-c7d5-4a45-9885-15aea9de23e5", Some(4.0), "Bob + alice"),
+            ("fbded00b-9a89-4a2a-9829-b93066548fc4", None, "Alice"),
+            ("00afb414-3500-4294-890b-d8ed40f18418", None, "Bob"),
+            ("a076b438-2e2e-49bc-a4df-8001f4784403", None, "Bob + alice"),
+            ("12b99e76-36ab-4b94-a360-385711b5cc75", Some(4.0), "Alice"),
+        ];
+        for (id, time, label) in rows {
+            sqlx::query("INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,speaker)
+                         VALUES (?, 'm', ?, 'wall', ?, ?)")
+                .bind(id).bind(id).bind(time).bind(label).execute(&pool).await.unwrap();
+        }
+        let labels = ["Alice".to_string(), "Bob + alice".to_string()];
+        for (filter, order) in [
+            (None, vec![1usize, 2, 3, 0, 4]),
+            (Some(labels.as_slice()), vec![1usize, 3, 0, 4]),
+        ] {
+            for size in [1, 2, 100] {
+                let mut ids = vec![];
+                for offset in (0..order.len()).step_by(size) {
+                    let (page, total) = MeetingsRepository::get_meeting_transcripts_paginated(
+                        &pool, "m", size as i64, offset as i64, filter,
+                    ).await.unwrap();
+                    assert_eq!(total as usize, order.len());
+                    ids.extend(page.into_iter().map(|row| row.id));
+                }
+                assert_eq!(ids, order.iter().map(|&i| rows[i].0).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn speaker_counts_cover_unloaded_pages_and_refresh_after_relabeling() {
         let pool = test_pool().await;
         sqlx::query(
@@ -390,17 +454,25 @@ mod tests {
         assert_eq!((refreshed[0].label.as_str(), refreshed[0].count), ("Speaker 1", 101));
     }
 
+    async fn apply_generated_title(pool: &SqlitePool, title: &str) -> bool {
+        let mut tx = pool.begin().await.unwrap();
+        let applied = MeetingsRepository::update_generated_meeting_title(&mut tx, "meeting-1", title)
+            .await.unwrap();
+        tx.commit().await.unwrap();
+        applied
+    }
+
     #[tokio::test]
     async fn generated_title_updates_automatic_names_but_manual_renames_win() {
         let pool = test_pool().await;
         insert_meeting(&pool, false).await;
-        assert!(MeetingsRepository::update_generated_meeting_title(&pool, "meeting-1", "Budget Review").await.unwrap());
+        assert!(apply_generated_title(&pool, "Budget Review").await);
         let row: (String, bool, String) = sqlx::query_as(
             "SELECT m.title, m.title_is_manual, c.meeting_name FROM meetings m JOIN transcript_chunks c ON c.meeting_id=m.id WHERE m.id='meeting-1'",
         ).fetch_one(&pool).await.unwrap();
         assert_eq!(row, ("Budget Review".into(), false, "Budget Review".into()));
         assert!(MeetingsRepository::update_meeting_title(&pool, "meeting-1", "My title").await.unwrap());
-        assert!(!MeetingsRepository::update_generated_meeting_title(&pool, "meeting-1", "Later summary").await.unwrap());
+        assert!(!apply_generated_title(&pool, "Later summary").await);
         let row: (String, String) = sqlx::query_as(
             "SELECT m.title, c.meeting_name FROM meetings m JOIN transcript_chunks c ON c.meeting_id=m.id WHERE m.id='meeting-1'",
         ).fetch_one(&pool).await.unwrap();
@@ -411,7 +483,7 @@ mod tests {
     async fn generated_title_preserves_existing_manual_names() {
         let pool = test_pool().await;
         insert_meeting(&pool, true).await;
-        assert!(!MeetingsRepository::update_generated_meeting_title(&pool, "meeting-1", "Generated").await.unwrap());
+        assert!(!apply_generated_title(&pool, "Generated").await);
         let title: String = sqlx::query_scalar("SELECT title FROM meetings WHERE id='meeting-1'").fetch_one(&pool).await.unwrap();
         assert_eq!(title, "Original");
     }
@@ -580,16 +652,19 @@ mod tests {
 async fn delete_meeting_with_transaction(
     transaction: &mut SqliteConnection,
     meeting_id: &str,
-) -> Result<bool, SqlxError> {
-    // Check if meeting exists
-    let meeting_exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM meetings WHERE id = ?")
-        .bind(meeting_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
-
-    if meeting_exists.is_none() {
+) -> Result<Option<DeletedMeeting>, SqlxError> {
+    // Return only the job removed by this transaction. A delayed post-commit
+    // signal must not affect a replacement job for the same meeting ID.
+    let deleted = sqlx::query_as::<_, DeletedMeeting>(
+        "SELECT s.process_id AS summary_process_id FROM meetings m
+         LEFT JOIN summary_processes s ON s.meeting_id = m.id WHERE m.id = ?",
+    )
+    .bind(meeting_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    if deleted.is_none() {
         error!("Meeting {} not found for deletion", meeting_id);
-        return Ok(false);
+        return Ok(None);
     }
 
     // Delete from related tables in proper order
@@ -640,5 +715,5 @@ async fn delete_meeting_with_transaction(
         .await?;
 
     // Contacts outlive their meetings; only deleting the contact removes it.
-    Ok(result.rows_affected() > 0)
+    Ok(deleted.filter(|_| result.rows_affected() > 0))
 }

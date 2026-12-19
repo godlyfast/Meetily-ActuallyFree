@@ -5,6 +5,8 @@
 # dependencies
 /node_modules
 **/models
+# The vendored Silero crate embeds its model at compile time (vendor/silero/PATCH.md).
+!vendor/silero/models/
 /.pnp
 .pnp.*
 .yarn/*

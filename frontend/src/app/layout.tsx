@@ -11,7 +11,7 @@ import { X } from 'lucide-react'
 import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
-import { launchRecording, requestRecordingStop } from '@/lib/recording-launch'
+import { launchRecording, prepareRecordingLaunch, requestRecordingStop } from '@/lib/recording-launch'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { applyAppTheme, getSavedAppTheme, themeInfo, THEME_BOOT_SCRIPT, useAppTheme } from '@/lib/app-theme'
@@ -30,12 +30,13 @@ import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcess
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { loadLabsPreferences } from '@/lib/labs'
-import { automatedRecording, endAutomatedRecording, markAutomatedStart } from '@/lib/meeting-automation'
+import { automatedRecording, endAutomatedRecording } from '@/lib/meeting-automation'
 import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
 import { CHROME_BOOT_SCRIPT } from '@/lib/window-chrome'
 import { RecordingPill } from '@/components/recording/RecordingPill'
+import { TrayRecordingStart } from '@/components/recording/TrayRecordingStart'
 import { GroupEditorHost } from '@/components/groups/GroupEditor'
 import { RecordingNotice } from '@/components/RecordingNotice'
 
@@ -145,7 +146,7 @@ export default function RootLayout({
 }) {
   const pathname = usePathname()
   const router = useRouter()
-  // Tray, notification and meeting-detection starts work from any page.
+  // Notification and meeting-detection starts work from any page.
   const startRecordingAnywhere = useRef<() => void>(() => undefined)
   const isMinibar = (pathname ?? '').startsWith('/minibar')
   const [showOnboarding, setShowOnboarding] = useState(false)
@@ -256,27 +257,6 @@ export default function RootLayout({
       return () => document.removeEventListener('contextmenu', handleContextMenu);
     }
   }, []);
-  useEffect(() => {
-    if (!startupResolved || startupError || pendingCrashReport) return
-    // Listen for tray recording toggle request
-    const unlisten = listen('request-recording-toggle', () => {
-      console.log('[Layout] Received request-recording-toggle from tray');
-
-      if (showOnboarding) {
-        toast.error("Please complete setup first", {
-          description: "You need to finish onboarding before you can start recording."
-        });
-      } else {
-        // If in main app, forward to useRecordingStart via window event
-        console.log('[Layout] Forwarding to start-recording-from-sidebar');
-        startRecordingAnywhere.current();
-      }
-    });
-
-    return () => {
-      unlisten.then(fn => fn());
-    };
-  }, [showOnboarding, startupResolved, startupError, pendingCrashReport]);
 
   useEffect(() => {
     if (!startupResolved || startupError || pendingCrashReport) return
@@ -288,6 +268,7 @@ export default function RootLayout({
           duration: 30000,
         });
         invoke('show_simple_notification', {
+          notificationType: 'RecordingWarning',
           title: event.payload.title,
           body: event.payload.message,
         }).catch(() => {});
@@ -305,6 +286,7 @@ export default function RootLayout({
   // ends. The compact bar's window never starts or stops recordings.
   useEffect(() => {
     if (!startupResolved || startupError || pendingCrashReport || isMinibar || !recordingNoticeAcknowledged) return
+    let pendingCall: { process: string; controller: AbortController } | null = null;
     const unlisten = listen<{ app: string; process: string; notify: boolean; active_media: boolean }>(
       'meeting-detected',
       (event) => {
@@ -322,10 +304,12 @@ export default function RootLayout({
         };
 
         if (loadLabsPreferences().meetingAutomation && active_media && !showOnboarding) {
+          pendingCall?.controller.abort();
+          const controller = new AbortController();
+          pendingCall = { process, controller };
+          const start = prepareRecordingLaunch(href => router.push(href), { call: { app, process }, signal: controller.signal });
           void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
-            if (state.is_recording) return;
-            markAutomatedStart({ app, process });
-            startRecording();
+            if (!state.is_recording) start();
           }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
           return;
         }
@@ -333,6 +317,7 @@ export default function RootLayout({
         // OS toast with a Start recording button (Windows native path).
         if (notify) {
           invoke('show_simple_notification', {
+            notificationType: 'MeetingDetected',
             title: `${app} meeting detected`,
             body: 'Start recording this meeting now?',
           }).catch(() => {});
@@ -363,9 +348,15 @@ export default function RootLayout({
 
     // Only a recording that automation started for this same call is stopped.
     const unlistenEnd = listen<{ app: string; process: string }>('meeting-ended', (event) => {
+      if (pendingCall?.process === event.payload.process) {
+        pendingCall.controller.abort();
+        pendingCall = null;
+      }
       const call = automatedRecording();
       if (!call || call.process !== event.payload.process || !loadLabsPreferences().meetingAutomation) return;
       void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
+        // Stop or a manual retry can release the call while this check runs.
+        if (automatedRecording()?.process !== call.process) return;
         if (!state.is_recording) {
           endAutomatedRecording();
           return;
@@ -376,6 +367,7 @@ export default function RootLayout({
     });
 
     return () => {
+      pendingCall?.controller.abort();
       unlisten.then((fn) => fn());
       unlistenStart.then((fn) => fn());
       unlistenEnd.then((fn) => fn());
@@ -540,6 +532,7 @@ export default function RootLayout({
                                     <RecordingPill />
                                     <GroupEditorHost />
                                     <RecordingNotice onAcknowledged={acknowledgeRecordingNotice} />
+                                    {recordingNoticeAcknowledged && <TrayRecordingStart />}
                                   </div>
                                 )}
                                 {/* Import audio overlay and dialog */}

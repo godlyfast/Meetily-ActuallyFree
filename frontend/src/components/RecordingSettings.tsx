@@ -7,6 +7,7 @@ import { invoke } from '@tauri-apps/api/core';
 import Analytics from '@/lib/analytics';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
+import { patchRecordingPreferences } from '@/lib/recording-preferences';
 
 /** A running app that can be recorded on its own (Windows and macOS). */
 export interface RecordableApp {
@@ -51,7 +52,7 @@ interface RecordingSettingsProps {
 }
 
 export function RecordingSettings({ onSave }: RecordingSettingsProps) {
-  const { updateRecordingsLocation, setSelectedDevices } = useConfig();
+  const { updateRecordingsLocation } = useConfig();
   const [preferences, setPreferences] = useState<RecordingPreferences>({
     save_folder: '',
     auto_save: true,
@@ -67,16 +68,13 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   const [isChoosingFolder, setIsChoosingFolder] = useState(false);
   const [showRecordingNotification, setShowRecordingNotification] = useState(true);
 
-  // Load recording preferences on component mount
+  // This snapshot belongs to the form. ConfigProvider owns device choices;
+  // this read can be older than a switch even if it finishes after the save.
   useEffect(() => {
     const loadPreferences = async () => {
       try {
         const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
         setPreferences(prefs);
-        setSelectedDevices({
-          micDevice: prefs.preferred_mic_device ?? null,
-          systemDevice: prefs.preferred_system_device ?? null,
-        });
       } catch (error) {
         console.error('Failed to load recording preferences:', error);
         // If loading fails, get default folder path
@@ -138,9 +136,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       const selectedFolder = await invoke<string | null>('select_recording_folder');
       if (!selectedFolder) return;
 
-      const current = await invoke<RecordingPreferences>('get_recording_preferences');
-      const newPreferences = { ...current, save_folder: selectedFolder };
-      await invoke('set_recording_preferences', { preferences: newPreferences });
+      const newPreferences = await patchRecordingPreferences({ save_folder: selectedFolder });
       setPreferences(newPreferences);
       updateRecordingsLocation(selectedFolder);
       onSave?.(newPreferences);
@@ -178,9 +174,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   const savePreferences = async (patch: Partial<RecordingPreferences>) => {
     setSaving(true);
     try {
-      const current = await invoke<RecordingPreferences>('get_recording_preferences');
-      const prefs = { ...current, ...patch };
-      await invoke('set_recording_preferences', { preferences: prefs });
+      const prefs = await patchRecordingPreferences(patch);
       setPreferences(prefs);
       onSave?.(prefs);
 
