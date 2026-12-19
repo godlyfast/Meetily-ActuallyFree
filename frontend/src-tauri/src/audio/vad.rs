@@ -777,10 +777,21 @@ mod tests {
         let transitions: usize = audio.chunks(480).map(|chunk| used.process(chunk).unwrap().len()).sum();
         assert!(transitions > 0, "fixture must exercise speech detection");
         used.restart();
+        assert!(used.get_current_speech().is_empty());
         let mut fresh = VadSession::new(config).unwrap();
+        let mut ends = 0;
         for chunk in audio.chunks(480) {
-            assert_eq!(used.process(chunk).unwrap(), fresh.process(chunk).unwrap());
+            let (restarted, new) = (used.process(chunk).unwrap(), fresh.process(chunk).unwrap());
+            // VadTransition's equality ignores the speech samples, so compare them too.
+            assert_eq!(restarted, new);
+            for pair in restarted.iter().zip(&new) {
+                if let (VadTransition::SpeechEnd { samples: a, .. }, VadTransition::SpeechEnd { samples: b, .. }) = pair {
+                    assert_eq!(a, b);
+                    ends += 1;
+                }
+            }
         }
+        assert!(ends > 0, "fixture must end an utterance");
         assert_eq!(used.processed_duration(), fresh.processed_duration());
     }
 
