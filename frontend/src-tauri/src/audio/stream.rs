@@ -968,8 +968,9 @@ pub struct AudioStreamManager {
     system_stream: Option<(SystemScope, AudioStream)>,
     output_attempt: Option<OutputAttempt>,
     state: Arc<RecordingState>,
-    // A Linux source that failed to close during Stop may have lost queued
-    // audio; Stop's own report carries it, since the switch reply is dropped.
+    // A failed Linux switch may have lost queued audio: a source that did not
+    // close, or a cleanup that failed. Stop's own report carries it, since the
+    // switch reply is dropped.
     #[cfg(target_os = "linux")]
     switch_stop_error: Option<String>,
 }
@@ -1267,13 +1268,24 @@ impl AudioStreamManager {
 
     /// A Linux switch lost its source for good. Like `fail_switch`, drain the
     /// other source through the normal bounded Stop before the fatal report
-    /// closes pipeline input, so its accepted audio is kept.
+    /// closes pipeline input, so its accepted audio is kept. The frontend drops
+    /// the switch reply once the recording ends, so the Stop that follows also
+    /// reports the failures that may have lost audio.
     #[cfg(target_os = "linux")]
-    fn fail_linux_switch(&mut self, error: anyhow::Error, stopping: impl Fn() -> bool) -> anyhow::Error {
+    fn fail_linux_switch(&mut self, error: anyhow::Error, close_failed: bool, stopping: impl Fn() -> bool) -> anyhow::Error {
         let cleanup = self.stop_streams();
-        if !stopping() {
+        let mut kept = vec![];
+        if stopping() {
+            // Stop was claimed during the drain and finds empty lanes: it reports
+            // the close failure instead of the fatal report.
+            if close_failed { kept.push(format!("A source switched during Stop did not close: {error:#}")); }
+        } else {
             self.state.report_linux_fatal(super::recording_state::AudioError::StreamFailed);
         }
+        if let Err(cleanup) = &cleanup {
+            kept.push(format!("Audio cleanup after a failed device switch: {cleanup:#}"));
+        }
+        if !kept.is_empty() { self.switch_stop_error = Some(kept.join("; ")); }
         match cleanup {
             Ok(()) => error,
             Err(cleanup) => anyhow::anyhow!("{error}; remaining audio cleanup failed: {cleanup}"),
@@ -1303,10 +1315,10 @@ impl AudioStreamManager {
         if let Some(stream) = current {
             if let Err(error) = stream.stop() {
                 if stopping() {
-                    self.switch_stop_error = Some(format!("{error:#}"));
+                    self.switch_stop_error = Some(format!("A source switched during Stop did not close: {error:#}"));
                     return Err(error);
                 }
-                return Err(self.fail_linux_switch(error, &stopping));
+                return Err(self.fail_linux_switch(error, true, &stopping));
             }
         }
         // Once Stop is claimed, open and publish nothing: Stop drains what is left.
@@ -1334,7 +1346,7 @@ impl AudioStreamManager {
                         Err(restore) => {
                             log::error!("Could not restore Linux source after switch: {}", restore);
                             if !stopping() {
-                                return Err(self.fail_linux_switch(error, &stopping));
+                                return Err(self.fail_linux_switch(error, false, &stopping));
                             }
                         }
                     }
@@ -1369,7 +1381,7 @@ impl AudioStreamManager {
 
         #[cfg(target_os = "linux")]
         if let Some(e) = self.switch_stop_error.take() {
-            errors.push(anyhow::anyhow!("A source switched during Stop did not close: {}", e));
+            errors.push(anyhow::anyhow!(e));
         }
 
         if !errors.is_empty() {
@@ -2208,25 +2220,31 @@ mod linux_switch_tests {
         streams.stop_streams().unwrap();
     }
 
+    // A recording whose microphone runs `close` when it stops.
+    async fn recording_with_mic(close: impl FnOnce(&Arc<RecordingState>) -> Result<()> + Send + 'static, closed: &Closed, speakers_close_fails: bool) -> AudioStreamManager {
+        let mut streams = AudioStreamManager::new(RecordingState::new());
+        streams.state.start_recording().unwrap();
+        let state = streams.state.clone();
+        let mic = LinuxStream::synthetic(move || close(&state)).await;
+        let device = Arc::new(AudioDevice::new("Mic".into(), Input));
+        streams.install_microphone(AudioStream { callbacks: StreamCallbacks::live(), device, backend: StreamBackend::Pulse(mic), capture: None });
+        streams.install_system(source("Speakers", Output, closed, speakers_close_fails).await, SystemScope::Output);
+        streams.state.finish_capture_setup();
+        streams
+    }
+
     #[tokio::test]
     async fn a_failed_switch_drains_the_other_source_before_the_fatal_report() {
         let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // The old source fails to close, or it closes and then fails to reopen.
         for close_fails in [true, false] {
             let closed = Closed::default();
-            let mut streams = AudioStreamManager::new(RecordingState::new());
-            streams.state.start_recording().unwrap();
-            let state = streams.state.clone();
             let live_at_mic_close = Arc::new(Mutex::new(None));
             let seen = live_at_mic_close.clone();
-            let mic = LinuxStream::synthetic(move || {
+            let mut streams = recording_with_mic(move |state| {
                 *seen.lock().unwrap() = Some(state.is_recording() && !state.has_fatal_error());
                 Ok(())
-            }).await;
-            let device = Arc::new(AudioDevice::new("Mic".into(), Input));
-            streams.install_microphone(AudioStream { callbacks: StreamCallbacks::live(), device, backend: StreamBackend::Pulse(mic), capture: None });
-            streams.install_system(source("Speakers", Output, &closed, close_fails).await, SystemScope::Output);
-            streams.state.finish_capture_setup();
+            }, &closed, close_fails).await;
             let err = streams.replace_linux_source_with(desk(), DeviceType::System, || false, |device, _| {
                 ready(Err(anyhow::anyhow!("{} is gone", device.name)))
             }).await.unwrap_err();
@@ -2234,6 +2252,47 @@ mod linux_switch_tests {
             assert_eq!(*live_at_mic_close.lock().unwrap(), Some(true),
                 "the microphone must drain before the fatal report closes pipeline input");
             assert!(streams.microphone_stream.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_claimed_during_the_drain_still_reports_the_failed_close() {
+        let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let closed = Closed::default();
+        let claimed = Arc::new(AtomicBool::new(false));
+        let claim = claimed.clone();
+        // Speakers fail to close; Stop is claimed while the microphone drains.
+        let mut streams = recording_with_mic(move |_| {
+            claim.store(true, Ordering::Release);
+            Ok(())
+        }, &closed, true).await;
+        let err = streams.replace_linux_source_with(desk(), DeviceType::System, || claimed.load(Ordering::Acquire), |_, _| {
+            ready(Err(anyhow::anyhow!("opened after a failed close")))
+        }).await.unwrap_err();
+        assert!(err.to_string().contains("Speakers did not drain"), "{err:#}");
+        assert!(claimed.load(Ordering::Acquire), "the drain claimed Stop");
+        assert!(streams.state.is_recording() && !streams.state.has_fatal_error(), "Stop reports, not a fatal");
+        let stopped = streams.stop_streams().unwrap_err();
+        assert!(format!("{stopped:#}").contains("Speakers did not drain"), "{stopped:#}");
+        assert!(streams.stop_streams().is_ok(), "Stop reports it once");
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_keeps_its_cleanup_failure_for_stop() {
+        let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The microphone fails to drain after the old source failed to close,
+        // or after it closed and then failed to reopen.
+        for close_fails in [true, false] {
+            let closed = Closed::default();
+            let mut streams = recording_with_mic(|_| anyhow::bail!("Mic did not drain"), &closed, close_fails).await;
+            let err = streams.replace_linux_source_with(desk(), DeviceType::System, || false, |device, _| {
+                ready(Err(anyhow::anyhow!("{} is gone", device.name)))
+            }).await.unwrap_err();
+            assert!(format!("{err:#}").contains("Mic did not drain"), "{err:#}");
+            assert!(streams.state.has_fatal_error());
+            // The fatal teardown ends in Stop, which must report the lost audio.
+            let stopped = streams.stop_streams().unwrap_err();
+            assert!(format!("{stopped:#}").contains("Mic did not drain"), "{stopped:#}");
         }
     }
 }
