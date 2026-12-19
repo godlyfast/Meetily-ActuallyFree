@@ -527,6 +527,17 @@ impl VadSession {
         self.state = VadState::Silence;
     }
 
+    /// Meetily: return to the state of a newly created session, keeping the loaded model. Unlike
+    /// `reset`, this also drops the buffered audio and restarts the sample counters, so it costs
+    /// nothing like building a new session (about 9 ms). See PATCH.md.
+    pub fn restart(&mut self) {
+        self.reset();
+        self.session_audio = Vec::new();
+        self.processed_samples = 0;
+        self.deleted_samples = 0;
+        self.cached_active_speech = Vec::new();
+    }
+
     /// Returns the length of the end silence in number of samples. The VAD may be showing this as
     /// speaking because of redemption frames or other parameters that slow down the speed it can
     /// switch at. But this measure is a raw unprocessed look of how many segments since the last

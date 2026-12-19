@@ -99,20 +99,12 @@ impl ContinuousVadProcessor {
         let end_ms = (self.processed_samples as f64 / 16000.0) * 1000.0;
         self.in_speech = false;
         self.last_logged_state = false;
-        // Silero's reset intentionally retains session_audio. Recreate the
+        // Silero's reset intentionally retains session_audio. Restart the
         // session so repeated callback-silence finalizations stay O(utterance)
         // in memory, then offset its future relative timestamps onto the
         // continuous meeting timeline.
-        match VadSession::new(self.config) {
-            Ok(session) => {
-                self.session = session;
-                self.session_start_sample = self.processed_samples;
-            }
-            Err(error) => {
-                warn!("Failed to recreate VAD session after forced finalization: {error:?}");
-                self.session.reset();
-            }
-        }
+        self.session.restart();
+        self.session_start_sample = self.processed_samples;
         let samples = std::mem::take(&mut self.current_speech);
         let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
         if peak == 0.0 {
@@ -137,13 +129,7 @@ impl ContinuousVadProcessor {
         if target_sample <= self.processed_samples {
             return;
         }
-        match VadSession::new(self.config) {
-            Ok(session) => self.session = session,
-            Err(error) => {
-                warn!("Failed to recreate VAD session after timeline discontinuity: {error:?}");
-                self.session.reset();
-            }
-        }
+        self.session.restart();
         self.buffer.clear();
         self.current_speech.clear();
         self.pre_roll.clear();
@@ -480,18 +466,13 @@ impl ContinuousVadProcessor {
 
                     self.current_speech.clear();
 
-                    // Recreate session so internal session_audio memory does not grow unbounded
-                    match VadSession::new(self.config) {
-                        Ok(session) => {
-                            self.session = session;
-                            // This frame was consumed by the old session; the new
-                            // session's zero is the beginning of the NEXT frame.
-                            self.session_start_sample = self.processed_samples + chunk.len();
-                        }
-                        Err(_e) => {
-                            self.session.reset();
-                        }
-                    }
+                    // Restart the session so internal session_audio memory does not grow
+                    // unbounded. Building a new one costs about 9 ms, which a post-call pass
+                    // paid thousands of times.
+                    self.session.restart();
+                    // This frame was consumed before the restart; the session's zero is
+                    // the beginning of the NEXT frame.
+                    self.session_start_sample = self.processed_samples + chunk.len();
                 }
             }
         }
@@ -519,10 +500,8 @@ impl ContinuousVadProcessor {
                         self.current_speech.clear();
                         self.in_speech = false;
                         self.last_logged_state = false;
-                        if let Ok(new_session) = VadSession::new(self.config) {
-                            self.session = new_session;
-                            self.session_start_sample = self.processed_samples + chunk.len();
-                        }
+                        self.session.restart();
+                        self.session_start_sample = self.processed_samples + chunk.len();
                     } else {
                         let start_ms = (self.speech_start_sample as f64 / 16000.0) * 1000.0;
                         let duration_ms = (segment_samples.len() as f64 / 16000.0) * 1000.0;
@@ -788,6 +767,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_restarted_vad_session_matches_a_new_one() {
+        let audio = generate_test_audio_with_speech(16.02, 16000);
+        let config = ContinuousVadProcessor::new_with_thresholds(16000, 800, 0.20, 0.10).unwrap().config;
+        let mut used = VadSession::new(config).unwrap();
+        let transitions: usize = audio.chunks(480).map(|chunk| used.process(chunk).unwrap().len()).sum();
+        assert!(transitions > 0, "fixture must exercise speech detection");
+        used.restart();
+        let mut fresh = VadSession::new(config).unwrap();
+        for chunk in audio.chunks(480) {
+            assert_eq!(used.process(chunk).unwrap(), fresh.process(chunk).unwrap());
+        }
+        assert_eq!(used.processed_duration(), fresh.processed_duration());
     }
 
     /// Local, read-only replay: decode a consenting fixture to mono 16 kHz f32le
