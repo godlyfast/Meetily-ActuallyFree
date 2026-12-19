@@ -11,6 +11,7 @@ use super::capture::pulse_linux::{self, DefaultRouteChanged, PulseCapture};
 use super::capture_worker::{CaptureWorker, NativeCleanup};
 use super::devices::AudioDevice;
 use super::pipeline::AudioCapture;
+use super::recording_commands::is_stopping;
 use super::recording_state::{AudioChunk, AudioError, DeviceType, RecordingState};
 
 static CLEANUP: once_cell::sync::Lazy<NativeCleanup> =
@@ -157,7 +158,9 @@ fn run(
             let outcome = native.run_timed_ready(|samples, first_frame| {
                 // Receiving frames while paused still proves the route recovered.
                 if !samples.is_empty() { resumed.set(true); }
-                if state.is_paused() || !state.is_recording() || stop.load(Ordering::Acquire) { return; }
+                // Like CPAL's callbacks, take nothing new in once Stop is claimed: Stop
+                // may still be waiting for a device switch to release the manager.
+                if state.is_paused() || !state.is_recording() || stop.load(Ordering::Acquire) || is_stopping() { return; }
                 // Bound by bytes as well as blocks even when the server delivers
                 // a large backlog/hole in a single peek.
                 for (index, samples) in samples.chunks(960 * channels as usize).enumerate() {
@@ -370,6 +373,35 @@ mod tests {
         let (_a, _a_tone) = sink("meetily_lifecycle_a", "440");
         receive_tone(&mut rx, 440.0).await;
         assert!(state.is_recording());
+        stream.stop().unwrap();
+        state.stop_recording();
+        assert!(!CLEANUP.is_pending());
+    }
+
+    #[tokio::test]
+    #[ignore = "Run test-linux-audio.sh: requires an isolated Pulse server"]
+    async fn isolated_linux_lifecycle_takes_no_audio_once_stop_is_claimed() {
+        assert_eq!(std::env::var("MEETILY_TEST_PULSE_ISOLATED").as_deref(), Ok("1"));
+        let (_sink, _tone) = sink("meetily_stop_claim", "440");
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state.set_audio_sender(tx);
+        let stream = LinuxStream::start(Arc::new(AudioDevice::new("meetily_stop_claim".into(), EndpointType::Output)),
+            state.clone(), DeviceType::System, None).await.unwrap();
+        receive_tone(&mut rx, 440.0).await;
+        // From the Stop click on, no new audio is taken in, even while Stop waits
+        // for a device switch to release the stream manager. A null sink's monitor
+        // delivers in bursts up to about 2 s apart, so judge by audio time.
+        let claim = super::super::recording_commands::claim_stop_for_test();
+        let claimed_at = state.get_active_recording_duration().unwrap();
+        let until = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(chunk)) = tokio::time::timeout_at(until, rx.recv()).await {
+            // The margin covers the gap between the audio and recording clocks.
+            assert!(chunk.timestamp <= claimed_at + 0.1,
+                "Linux capture took in audio from {:.2} s, after Stop was claimed at {claimed_at:.2} s", chunk.timestamp);
+        }
+        drop(claim);
         stream.stop().unwrap();
         state.stop_recording();
         assert!(!CLEANUP.is_pending());

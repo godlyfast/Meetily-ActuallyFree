@@ -73,6 +73,13 @@ impl Drop for StopGuard {
     }
 }
 
+/// Claim Stop the way `stop_recording` does, until the returned guard drops.
+#[cfg(test)]
+pub(super) fn claim_stop_for_test() -> impl Sized {
+    assert!(IS_STOPPING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+    StopGuard
+}
+
 /// Whether a recording session is currently active (for the auto compact bar).
 pub fn is_recording_active() -> bool {
     IS_RECORDING.load(Ordering::SeqCst)
