@@ -2141,6 +2141,7 @@ mod linux_switch_tests {
             }).await.unwrap_err();
             assert!(err.to_string().contains("Speakers did not drain"), "{err:#}");
             assert_eq!(streams.state.is_recording(), stopping, "a fatal report ends the recording");
+            assert_eq!(streams.state.has_fatal_error(), !stopping);
             let stopped = streams.stop_streams();
             assert_eq!(stopped.is_err(), stopping);
             if let Err(err) = stopped {
@@ -2167,5 +2168,25 @@ mod linux_switch_tests {
         assert!(streams.state.is_recording(), "only Stop ends the recording");
         streams.stop_streams().unwrap();
         assert_eq!(*closed.lock().unwrap(), ["Speakers", "Mic"]);
+    }
+
+    #[tokio::test]
+    async fn a_rollback_that_fails_during_stop_is_not_fatal() {
+        let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let closed = Closed::default();
+        let mut streams = recording(&closed, false).await;
+        let claimed = AtomicBool::new(false);
+        let mut opened = vec![];
+        let err = streams.replace_linux_source_with(desk(), DeviceType::System, || claimed.load(Ordering::Acquire), |device, _| {
+            // Desk fails; Stop is claimed while Speakers reopens, and that fails too.
+            if !opened.is_empty() { claimed.store(true, Ordering::Release); }
+            opened.push(device.name.clone());
+            ready(Err(anyhow::anyhow!("{} is gone", device.name)))
+        }).await.unwrap_err();
+        assert_eq!(err.to_string(), "Desk is gone");
+        assert_eq!(opened, ["Desk", "Speakers"]);
+        assert!(streams.system_stream.is_none());
+        assert!(streams.state.is_recording() && !streams.state.has_fatal_error(), "only Stop ends the recording");
+        streams.stop_streams().unwrap();
     }
 }
