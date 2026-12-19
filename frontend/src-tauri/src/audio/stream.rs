@@ -968,6 +968,10 @@ pub struct AudioStreamManager {
     system_stream: Option<(SystemScope, AudioStream)>,
     output_attempt: Option<OutputAttempt>,
     state: Arc<RecordingState>,
+    // A Linux source that failed to close during Stop may have lost queued
+    // audio; Stop's own report carries it, since the switch reply is dropped.
+    #[cfg(target_os = "linux")]
+    switch_stop_error: Option<String>,
 }
 
 // The live tap owns the resolved processes. Its display name is not a device,
@@ -987,6 +991,8 @@ impl AudioStreamManager {
             system_stream: None,
             output_attempt: None,
             state,
+            #[cfg(target_os = "linux")]
+            switch_stop_error: None,
         }
     }
 
@@ -1258,16 +1264,14 @@ impl AudioStreamManager {
         let put = move |manager: &mut Self, stream: AudioStream| {
             if mic { manager.microphone_stream = Some(stream) } else { manager.system_stream = Some((SystemScope::Output, stream)) }
         };
-        // Once Stop is claimed, a failure here is Stop's to drain. A fatal report
-        // would close the pipeline early and show a spurious recording error.
-        let fatal = |state: &RecordingState| if !is_stopping() {
-            state.report_linux_fatal(super::recording_state::AudioError::StreamFailed);
-        };
+        // Once Stop is claimed, failures here are Stop's to drain and report. A
+        // fatal report would close the pipeline early and show a false error.
         let current = if mic { self.microphone_stream.take() } else { self.system_stream.take().map(|(_, stream)| stream) };
         let previous = current.as_ref().map(|stream| stream.device.clone());
         if let Some(stream) = current {
             if let Err(error) = stream.stop() {
-                fatal(&self.state);
+                if is_stopping() { self.switch_stop_error = Some(format!("{error:#}")); }
+                else { self.state.report_linux_fatal(super::recording_state::AudioError::StreamFailed); }
                 return Err(error);
             }
         }
@@ -1275,9 +1279,9 @@ impl AudioStreamManager {
         anyhow::ensure!(!is_stopping(), "Recording ended during device switch");
         match AudioStream::create(device.clone(), self.state.clone(), role.clone(), None).await {
             Ok(stream) if is_stopping() => {
-                if let Err(error) = stream.stop() {
-                    log::warn!("Could not close a Linux source opened during Stop: {}", error);
-                }
+                // Stop is waiting for this manager and stops the microphone first.
+                // Closing the new source here would keep the microphone recording.
+                put(self, stream);
                 anyhow::bail!("Recording ended during device switch")
             }
             Ok(stream) => {
@@ -1294,7 +1298,9 @@ impl AudioStreamManager {
                         Ok(stream) => put(self, stream),
                         Err(restore) => {
                             log::error!("Could not restore Linux source after switch: {}", restore);
-                            fatal(&self.state);
+                            if !is_stopping() {
+                                self.state.report_linux_fatal(super::recording_state::AudioError::StreamFailed);
+                            }
                         }
                     }
                 }
@@ -1324,6 +1330,11 @@ impl AudioStreamManager {
                 error!("Failed to stop system stream: {}", e);
                 errors.push(e);
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(e) = self.switch_stop_error.take() {
+            errors.push(anyhow::anyhow!("A source switched during Stop did not close: {}", e));
         }
 
         if !errors.is_empty() {
