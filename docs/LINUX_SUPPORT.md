@@ -27,9 +27,12 @@ are separate from a published Linux release.
   Disconnections warn and retry for approximately 30 seconds. Exhaustion, worker
   panic or DSP disconnection reports a fatal failure. Startup failure of a
   selected source fails Start. No silent source substitution occurs.
-- Stop requests a server timing cutoff, preserves queued frames through that
-  cutoff, then drains accepted DSP blocks. Native cleanup has a three-second
-  caller wait; its retained owner blocks restart if cleanup continues.
+- Once Stop is claimed, capture takes in no new audio, as the CPAL and Core
+  Audio callbacks do; blocks the DSP worker already accepted still drain.
+  Closing a source requests a server timing cutoff and consumes queued frames
+  through it (kept during a device switch, discarded during Stop), then drains
+  accepted DSP blocks. Native cleanup has a three-second caller wait; its
+  retained owner blocks restart if cleanup continues.
 - `AudioStreamManager::replace_linux_source` changes only the requested source.
   A failed replacement restores its previous endpoint; failed restoration or
   failed teardown is terminal. The manager mutex serializes replacements.

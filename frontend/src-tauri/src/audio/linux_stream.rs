@@ -395,14 +395,19 @@ mod tests {
         // delivers in bursts up to about 2 s apart, so judge by audio time.
         let claim = super::super::recording_commands::claim_stop_for_test();
         let claimed_at = state.get_active_recording_duration().unwrap();
+        // The margin covers the gap between the audio and recording clocks.
+        let before_claim = |chunk: AudioChunk| assert!(chunk.timestamp <= claimed_at + 0.1,
+            "Linux capture took in audio from {:.2} s, after Stop was claimed at {claimed_at:.2} s", chunk.timestamp);
         let until = tokio::time::Instant::now() + Duration::from_secs(4);
         while let Ok(Some(chunk)) = tokio::time::timeout_at(until, rx.recv()).await {
-            // The margin covers the gap between the audio and recording clocks.
-            assert!(chunk.timestamp <= claimed_at + 0.1,
-                "Linux capture took in audio from {:.2} s, after Stop was claimed at {claimed_at:.2} s", chunk.timestamp);
+            before_claim(chunk);
+        }
+        // The source's closeout runs while Stop is still claimed, as it does in Stop.
+        stream.stop().unwrap();
+        while let Ok(chunk) = rx.try_recv() {
+            before_claim(chunk);
         }
         drop(claim);
-        stream.stop().unwrap();
         state.stop_recording();
         assert!(!CLEANUP.is_pending());
     }
