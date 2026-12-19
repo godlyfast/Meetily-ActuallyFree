@@ -1256,9 +1256,26 @@ impl AudioStreamManager {
         }
     }
 
-    /// Stop all audio streams
+    /// Replace one Linux capture source in place during a recording.
     #[cfg(target_os = "linux")]
     pub async fn replace_linux_source(&mut self, device: Arc<AudioDevice>, role: DeviceType) -> Result<bool> {
+        let state = self.state.clone();
+        self.replace_linux_source_with(device, role, is_stopping, move |device, role| {
+            AudioStream::create(device, state.clone(), role, None)
+        }).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn replace_linux_source_with<F>(
+        &mut self,
+        device: Arc<AudioDevice>,
+        role: DeviceType,
+        stopping: impl Fn() -> bool,
+        mut open: impl FnMut(Arc<AudioDevice>, DeviceType) -> F,
+    ) -> Result<bool>
+    where
+        F: std::future::Future<Output = Result<AudioStream>>,
+    {
         let mic = role == DeviceType::Microphone;
         // Linux system capture is always installed with the Output scope.
         let put = move |manager: &mut Self, stream: AudioStream| {
@@ -1270,15 +1287,15 @@ impl AudioStreamManager {
         let previous = current.as_ref().map(|stream| stream.device.clone());
         if let Some(stream) = current {
             if let Err(error) = stream.stop() {
-                if is_stopping() { self.switch_stop_error = Some(format!("{error:#}")); }
+                if stopping() { self.switch_stop_error = Some(format!("{error:#}")); }
                 else { self.state.report_linux_fatal(super::recording_state::AudioError::StreamFailed); }
                 return Err(error);
             }
         }
         // Once Stop is claimed, open and publish nothing: Stop drains what is left.
-        anyhow::ensure!(!is_stopping(), "Recording ended during device switch");
-        match AudioStream::create(device.clone(), self.state.clone(), role.clone(), None).await {
-            Ok(stream) if is_stopping() => {
+        anyhow::ensure!(!stopping(), "Recording ended during device switch");
+        match open(device.clone(), role.clone()).await {
+            Ok(stream) if stopping() => {
                 // Stop is waiting for this manager and stops the microphone first.
                 // Closing the new source here would keep the microphone recording.
                 put(self, stream);
@@ -1293,12 +1310,12 @@ impl AudioStreamManager {
             }
             Err(error) => {
                 // Roll back only this source; the other source never stops.
-                if let Some(previous) = previous.filter(|_| !is_stopping()) {
-                    match AudioStream::create(previous, self.state.clone(), role.clone(), None).await {
+                if let Some(previous) = previous.filter(|_| !stopping()) {
+                    match open(previous, role.clone()).await {
                         Ok(stream) => put(self, stream),
                         Err(restore) => {
                             log::error!("Could not restore Linux source after switch: {}", restore);
-                            if !is_stopping() {
+                            if !stopping() {
                                 self.state.report_linux_fatal(super::recording_state::AudioError::StreamFailed);
                             }
                         }
@@ -2037,5 +2054,118 @@ mod live_reconnect_tests {
             assert!(streams.microphone_stream.is_none());
             assert_eq!(streams.active_stream_count(), 1);
         }
+    }
+}
+
+// Stop claims IS_STOPPING, then waits on the manager a switch is holding.
+// These drive the Linux switch with Stop claimed at each step.
+#[cfg(all(test, target_os = "linux"))]
+mod linux_switch_tests {
+    use super::*;
+    use super::super::linux_stream::{LinuxStream, TEST_STREAMS};
+    use crate::audio::devices::DeviceType::{Input, Output};
+    use std::future::ready;
+    use std::sync::{atomic::AtomicBool, Mutex};
+
+    type Closed = Arc<Mutex<Vec<&'static str>>>;
+
+    // A live source without native capture; stopping it records its name.
+    async fn source(name: &'static str, endpoint: crate::audio::devices::DeviceType, closed: &Closed, close_fails: bool) -> AudioStream {
+        let log = closed.clone();
+        let stream = LinuxStream::synthetic(move || {
+            log.lock().unwrap().push(name);
+            if close_fails { anyhow::bail!("{name} did not drain") }
+            Ok(())
+        }).await;
+        let device = Arc::new(AudioDevice::new(name.into(), endpoint));
+        AudioStream { callbacks: StreamCallbacks::live(), device, backend: StreamBackend::Pulse(stream), capture: None }
+    }
+
+    async fn recording(closed: &Closed, speakers_close_fails: bool) -> AudioStreamManager {
+        let mut streams = AudioStreamManager::new(RecordingState::new());
+        streams.state.start_recording().unwrap();
+        streams.install_microphone(source("Mic", Input, closed, false).await);
+        streams.install_system(source("Speakers", Output, closed, speakers_close_fails).await, SystemScope::Output);
+        streams.state.finish_capture_setup();
+        streams
+    }
+
+    fn desk() -> Arc<AudioDevice> {
+        Arc::new(AudioDevice::new("Desk".into(), Output))
+    }
+
+    #[tokio::test]
+    async fn a_switch_opens_nothing_once_stop_is_claimed() {
+        let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let closed = Closed::default();
+        let mut streams = recording(&closed, false).await;
+        let err = streams.replace_linux_source_with(desk(), DeviceType::System, || true, |_, _| {
+            ready(Err(anyhow::anyhow!("opened after Stop")))
+        }).await.unwrap_err();
+        assert!(err.to_string().contains("Recording ended"), "{err:#}");
+        assert!(streams.system_stream.is_none());
+        assert!(streams.state.is_recording(), "only Stop ends the recording");
+        streams.stop_streams().unwrap();
+        assert_eq!(*closed.lock().unwrap(), ["Speakers", "Mic"]);
+    }
+
+    #[tokio::test]
+    async fn a_source_opened_during_stop_is_closed_by_stop_after_the_mic() {
+        let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let closed = Closed::default();
+        let mut streams = recording(&closed, false).await;
+        let speakers = streams.state.get_system_device().unwrap();
+        let claimed = AtomicBool::new(false);
+        let err = streams.replace_linux_source_with(desk(), DeviceType::System, || claimed.load(Ordering::Acquire), |_, _| {
+            // Stop is claimed while the new source opens.
+            claimed.store(true, Ordering::Release);
+            let closed = closed.clone();
+            async move { Ok(source("Desk", Output, &closed, false).await) }
+        }).await.unwrap_err();
+        assert!(err.to_string().contains("Recording ended"), "{err:#}");
+        assert_eq!(streams.system_stream.as_ref().unwrap().1.device.name, "Desk");
+        assert!(Arc::ptr_eq(&streams.state.get_system_device().unwrap(), &speakers), "the switch did not succeed");
+        assert_eq!(*closed.lock().unwrap(), ["Speakers"]);
+        streams.stop_streams().unwrap();
+        assert_eq!(*closed.lock().unwrap(), ["Speakers", "Mic", "Desk"]);
+    }
+
+    #[tokio::test]
+    async fn a_close_failure_is_reported_by_stop_during_stop_and_fatal_otherwise() {
+        let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for stopping in [true, false] {
+            let closed = Closed::default();
+            let mut streams = recording(&closed, true).await;
+            let err = streams.replace_linux_source_with(desk(), DeviceType::System, || stopping, |_, _| {
+                ready(Err(anyhow::anyhow!("opened after a failed close")))
+            }).await.unwrap_err();
+            assert!(err.to_string().contains("Speakers did not drain"), "{err:#}");
+            assert_eq!(streams.state.is_recording(), stopping, "a fatal report ends the recording");
+            let stopped = streams.stop_streams();
+            assert_eq!(stopped.is_err(), stopping);
+            if let Err(err) = stopped {
+                assert!(format!("{err:#}").contains("Speakers did not drain"), "{err:#}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_during_stop_does_not_reopen_the_old_source() {
+        let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let closed = Closed::default();
+        let mut streams = recording(&closed, false).await;
+        let claimed = AtomicBool::new(false);
+        let mut opened = vec![];
+        let err = streams.replace_linux_source_with(desk(), DeviceType::System, || claimed.load(Ordering::Acquire), |device, _| {
+            opened.push(device.name.clone());
+            claimed.store(true, Ordering::Release);
+            ready(Err(anyhow::anyhow!("Desk is gone")))
+        }).await.unwrap_err();
+        assert_eq!(err.to_string(), "Desk is gone");
+        assert_eq!(opened, ["Desk"]);
+        assert!(streams.system_stream.is_none());
+        assert!(streams.state.is_recording(), "only Stop ends the recording");
+        streams.stop_streams().unwrap();
+        assert_eq!(*closed.lock().unwrap(), ["Speakers", "Mic"]);
     }
 }
