@@ -1258,11 +1258,16 @@ impl AudioStreamManager {
         let put = move |manager: &mut Self, stream: AudioStream| {
             if mic { manager.microphone_stream = Some(stream) } else { manager.system_stream = Some((SystemScope::Output, stream)) }
         };
+        // Once Stop is claimed, a failure here is Stop's to drain. A fatal report
+        // would close the pipeline early and show a spurious recording error.
+        let fatal = |state: &RecordingState| if !is_stopping() {
+            state.report_linux_fatal(super::recording_state::AudioError::StreamFailed);
+        };
         let current = if mic { self.microphone_stream.take() } else { self.system_stream.take().map(|(_, stream)| stream) };
         let previous = current.as_ref().map(|stream| stream.device.clone());
         if let Some(stream) = current {
             if let Err(error) = stream.stop() {
-                self.state.report_linux_fatal(super::recording_state::AudioError::StreamFailed);
+                fatal(&self.state);
                 return Err(error);
             }
         }
@@ -1289,7 +1294,7 @@ impl AudioStreamManager {
                         Ok(stream) => put(self, stream),
                         Err(restore) => {
                             log::error!("Could not restore Linux source after switch: {}", restore);
-                            self.state.report_linux_fatal(super::recording_state::AudioError::StreamFailed);
+                            fatal(&self.state);
                         }
                     }
                 }
