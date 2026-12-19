@@ -4,6 +4,39 @@
 
 [Project website](https://tylerbuza.github.io/Meetily-ActuallyFree/) · [Release notes](https://github.com/TylerBuza/Meetily-ActuallyFree/releases) · [Report an issue](https://github.com/TylerBuza/Meetily-ActuallyFree/issues)
 
+## This fork
+
+This fork makes the Linux app faster on computers with an NVIDIA GPU. It follows [TylerBuza/Meetily-ActuallyFree](https://github.com/TylerBuza/Meetily-ActuallyFree), merged up to **v0.2.25**, on its default branch `linux-perf`; `main` mirrors upstream. It publishes no downloads. The table under **Download** links upstream's builds; build this fork yourself with the CUDA script below. Everything from **Download** on is upstream's README.
+
+### What changes
+
+The figures come from one laptop (13th-gen Intel HX CPU, RTX 40-series laptop GPU), recorded meetings, and the timing checks in [`perf_checks.rs`](frontend/src-tauri/src/perf_checks.rs). "Before" is upstream's v0.2.24 Linux preview unless noted.
+
+- **Whisper on CUDA.** For a 24-minute meeting (242 segments), Whisper's part of the post-call pass takes 546 s on Vulkan, as in upstream's build, and 20 s on CUDA.
+- **Speaker labels on the GPU.** CUDA builds load ONNX Runtime 1.32 at run time and run Nemotron on the GPU (774 MiB of VRAM). If the GPU session cannot start, Nemotron falls back to the CPU. Live labels drop from 85 to 5 CPU-seconds per minute. Post-call labels for the same meeting drop from 64 s to 2.3 s.
+- **Speech detection stops spinning.** Silero VAD runs each session on one thread instead of four spinning ones ([`vendor/silero`](vendor/silero/PATCH.md)). Live detection on both tracks drops from about 314 CPU-seconds per minute to under 1, with identical segments. This change applies on every platform.
+- **Parakeet within bounds.** Parakeet used a thread on every core, with workers that spin while idle. It now uses four encoder threads, one thread for the other steps, and idle workers sleep. A live segment takes about 200 ms instead of 430 ms, and 0.6 CPU-seconds instead of 11.4.
+- **All together.** In a 3-minute replay of a real meeting through every live engine, the app used about 9 cores before and a quarter of one after. A transcript line arrived 188 ms after speech ended instead of 427 ms (median; worst case 317 ms instead of 791 ms). The "before" here already had the Parakeet fix.
+- **The call is no longer transcribed twice.** When your microphone picks up the other side from your speakers, the post-call pass now mutes those stretches of the microphone track. In two real meetings, microphone words repeating the call fell from 857 to 31 and from 365 to 3, at a cost of at most about 1 % of your own words.
+- **A lighter recording screen.** WebKitGTK redraws every frame while any CSS animation runs. Recording indicators no longer loop, and the level meters no longer animate. The recording screen uses 0.15 cores instead of 0.44 when idle, and 0.41 instead of 0.71 with levels and transcript lines (measured with mock data).
+- **Whole turns in the live transcript.** The typewriter effect is gone. It kept the rest of a speaker's turn hidden until someone else spoke.
+- **Device switches during Stop (Linux).** Output switches now queue like microphone switches. A switch that overlaps Stop opens no new source and leaves cleanup to Stop.
+
+### Build with CUDA
+
+Install everything the [Linux build guide](docs/building_in_linux.md) lists, plus the CUDA 13 toolkit and cuDNN 9. The build uses your CPU's native instructions and your system's CUDA libraries. Build it on the machine that will run it.
+
+```sh
+cd frontend && corepack pnpm install --frozen-lockfile && cd ..
+frontend/scripts/build-linux-cuda.sh runtime   # pinned ONNX Runtime 1.32, hash-checked
+frontend/scripts/build-linux-cuda.sh helper    # summary sidecar (llama.cpp on CUDA)
+frontend/scripts/build-linux-cuda.sh app
+frontend/scripts/build-linux-cuda.sh install ~/.local/share/meetily-cuda
+~/.local/share/meetily-cuda/bin/meetily
+```
+
+`CMAKE_CUDA_ARCHITECTURES` defaults to 89 (RTX 40 series); set it for other GPUs. Builds use 8 jobs; `CARGO_BUILD_JOBS` changes that. The installed app keeps its models, meetings and settings in `bin/data`, next to the executable. `build-linux-cuda.sh test` runs the Rust tests with the same features. The script's header lists every option.
+
 ## Download
 
 | Platform | Download | Choose this file |
