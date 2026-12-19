@@ -2258,23 +2258,28 @@ mod linux_switch_tests {
     #[tokio::test]
     async fn a_stop_claimed_during_the_drain_still_reports_the_failed_close() {
         let _streams = TEST_STREAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let closed = Closed::default();
-        let claimed = Arc::new(AtomicBool::new(false));
-        let claim = claimed.clone();
-        // Speakers fail to close; Stop is claimed while the microphone drains.
-        let mut streams = recording_with_mic(move |_| {
-            claim.store(true, Ordering::Release);
-            Ok(())
-        }, &closed, true).await;
-        let err = streams.replace_linux_source_with(desk(), DeviceType::System, || claimed.load(Ordering::Acquire), |_, _| {
-            ready(Err(anyhow::anyhow!("opened after a failed close")))
-        }).await.unwrap_err();
-        assert!(err.to_string().contains("Speakers did not drain"), "{err:#}");
-        assert!(claimed.load(Ordering::Acquire), "the drain claimed Stop");
-        assert!(streams.state.is_recording() && !streams.state.has_fatal_error(), "Stop reports, not a fatal");
-        let stopped = streams.stop_streams().unwrap_err();
-        assert!(format!("{stopped:#}").contains("Speakers did not drain"), "{stopped:#}");
-        assert!(streams.stop_streams().is_ok(), "Stop reports it once");
+        // Speakers fail to close; Stop is claimed while the microphone drains,
+        // and the microphone may fail to drain too.
+        for mic_close_fails in [false, true] {
+            let closed = Closed::default();
+            let claimed = Arc::new(AtomicBool::new(false));
+            let claim = claimed.clone();
+            let mut streams = recording_with_mic(move |_| {
+                claim.store(true, Ordering::Release);
+                if mic_close_fails { anyhow::bail!("Mic did not drain") }
+                Ok(())
+            }, &closed, true).await;
+            let err = streams.replace_linux_source_with(desk(), DeviceType::System, || claimed.load(Ordering::Acquire), |_, _| {
+                ready(Err(anyhow::anyhow!("opened after a failed close")))
+            }).await.unwrap_err();
+            assert!(err.to_string().contains("Speakers did not drain"), "{err:#}");
+            assert!(claimed.load(Ordering::Acquire), "the drain claimed Stop");
+            assert!(streams.state.is_recording() && !streams.state.has_fatal_error(), "Stop reports, not a fatal");
+            let stopped = format!("{:#}", streams.stop_streams().unwrap_err());
+            assert_eq!(stopped.matches("Speakers did not drain").count(), 1, "{stopped}");
+            assert_eq!(stopped.matches("Mic did not drain").count(), usize::from(mic_close_fails), "{stopped}");
+            assert!(streams.stop_streams().is_ok(), "Stop reports them once");
+        }
     }
 
     #[tokio::test]
