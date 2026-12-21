@@ -199,7 +199,7 @@ fn mute(mic: &mut [f32], muted: &[bool]) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Deterministic white noise in [-1, 1).
@@ -238,7 +238,7 @@ mod tests {
     /// The other side talks in even seconds. The user talks alone in seconds 3, 7, 11, ... and over
     /// the other side in seconds 40-49. A background about 24 dB below the user runs throughout
     /// (as in real recordings, where it sits near -36 dBFS).
-    fn meeting() -> (Vec<f32>, Vec<f32>) {
+    pub(crate) fn meeting() -> (Vec<f32>, Vec<f32>) {
         let system = bursts(1, SECONDS, 0.3, |s| s % 2 == 0);
         let own = bursts(2, SECONDS, 0.3, |s| s % 4 == 3 || (40..50).contains(&s));
         let background = noise(3, SECONDS * SAMPLE_RATE);

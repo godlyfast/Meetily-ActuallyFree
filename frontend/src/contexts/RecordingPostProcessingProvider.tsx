@@ -3,6 +3,8 @@
 import React, { useEffect, useRef } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { useRecordingStop } from '@/hooks/useRecordingStop';
+import type { RecordingCompletion } from '@/services/recordingService';
+import { useTranscripts } from './TranscriptContext';
 import { toast } from 'sonner';
 import { PostCallJobsProvider } from './PostCallJobsContext';
 
@@ -21,7 +23,10 @@ import { PostCallJobsProvider } from './PostCallJobsContext';
  */
 export function RecordingPostProcessingProvider({ children }: { children: React.ReactNode }) {
   const { handleRecordingStop } = useRecordingStop();
+  const { canCompleteRecording } = useTranscripts();
   const handleRecordingStopRef = useRef(handleRecordingStop);
+  const lastCompletionId = useRef<string | null>(null);
+  const lastCompletionFolder = useRef<string | null>(null);
 
   // Keep the native listener mounted for the provider's full lifetime. The stop
   // handler closes over live recording state and can change every render, but a
@@ -37,15 +42,18 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
     const setupListener = async () => {
       try {
         // Listen for recording-stop-complete event from Rust
-        const unlisten = await listen<{
-          call_api: boolean;
-          folder_path?: string | null;
-          meeting_name?: string | null;
-          audio_save_error?: string | null;
-        }>('recording-stop-complete', (event) => {
+        const unlisten = await listen<RecordingCompletion>('recording-stop-complete', (event) => {
+          if (disposed) return;
           console.log('[RecordingPostProcessing] Received recording-stop-complete event:', event.payload);
 
-          const { call_api, folder_path, meeting_name, audio_save_error } = event.payload;
+          const { call_api, recording_id, folder_path, meeting_name, audio_save_error } = event.payload;
+          // Reject a replay before it can restore consumed metadata, even
+          // when no recording folder was available.
+          if (recording_id) {
+            if (recording_id === lastCompletionId.current || !canCompleteRecording(recording_id)) return;
+            lastCompletionId.current = recording_id;
+          } else if (folder_path && folder_path === lastCompletionFolder.current) return;
+          if (folder_path) lastCompletionFolder.current = folder_path;
           if (audio_save_error) {
             toast.error('Some or all meeting audio could not be saved. The transcript will still be kept.', {
               description: audio_save_error,
@@ -62,7 +70,7 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
           } else {
             sessionStorage.removeItem('last_recording_meeting_name');
           }
-          void handleRecordingStopRef.current(call_api);
+          void handleRecordingStopRef.current(call_api, event.payload);
         });
 
         // StrictMode can clean up an effect before the asynchronous registration
@@ -88,29 +96,35 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
         unlistenFn();
       }
     };
-  }, []);
+  }, [canCompleteRecording]);
 
   useEffect(() => {
-    let unlistenFn: (() => void) | undefined;
+    const unlisteners: Array<() => void> = [];
     let disposed = false;
+    const register = (listener: Promise<() => void>) => {
+      void listener.then(unlisten => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      }).catch(error => console.error('[RecordingPostProcessing] Failed to listen for recording errors:', error));
+    };
 
-    void listen<string>('recording-error', (event) => {
+    register(listen<string>('recording-error', (event) => {
       toast.error(event.payload || 'Recording stopped because audio capture failed.', {
         duration: 10000,
       });
-    }).then((unlisten) => {
-      if (disposed) {
-        unlisten();
-      } else {
-        unlistenFn = unlisten;
-      }
-    }).catch((error) => {
-      console.error('[RecordingPostProcessing] Failed to listen for recording errors:', error);
-    });
+    }));
+    // Worker verification runs before the save handoff. A gap warrants a
+    // warning, not another Stop or suppression of the remaining transcript.
+    register(listen('transcript-chunk-loss-detected', () => {
+      toast.error('The transcript may be incomplete', {
+        description: 'Some speech could not be processed. Review the recording if audio is available.',
+        duration: 10000,
+      });
+    }));
 
     return () => {
       disposed = true;
-      unlistenFn?.();
+      unlisteners.forEach(unlisten => unlisten());
     };
   }, []);
 

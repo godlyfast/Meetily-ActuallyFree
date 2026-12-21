@@ -7,6 +7,7 @@ import { Search } from "lucide-react"
 
 import { cn } from "@/lib/utils"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { useI18n } from "@/i18n"
 
 const Command = React.forwardRef<
   React.ElementRef<typeof CommandPrimitive>,
@@ -35,20 +36,23 @@ const CommandDialog = ({
   children,
   commandProps,
   contentClassName,
-  title = "Command menu",
+  title,
   showCloseButton = true,
   anchor = "center",
   ...props
 }: CommandDialogProps) => {
+  const { t } = useI18n()
+  const menuTitle = title ?? t("ui.commandMenu")
   return (
     <Dialog {...props}>
       <DialogContent
+        aria-describedby={undefined}
         className={cn("gap-0 overflow-hidden p-0", contentClassName)}
         showCloseButton={showCloseButton}
         anchor={anchor}
       >
-        <DialogTitle className="sr-only">{title}</DialogTitle>
-        <Command {...commandProps} className={cn(commandProps?.className)}>
+        <DialogTitle className="sr-only">{menuTitle}</DialogTitle>
+        <Command label={menuTitle} {...commandProps} className={cn(commandProps?.className)}>
           {children}
         </Command>
       </DialogContent>

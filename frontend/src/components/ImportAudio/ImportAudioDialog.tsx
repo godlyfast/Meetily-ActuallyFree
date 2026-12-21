@@ -1,3 +1,5 @@
+'use client';
+
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Spinner } from '@/components/ui/spinner';
 import {
@@ -22,6 +24,7 @@ import {
   DialogTitle,
 } from '../ui/dialog';
 import { Button } from '../ui/button';
+import { Progress } from '../ui/progress';
 import { Input } from '../ui/input';
 import {
   Select,
@@ -32,11 +35,13 @@ import {
 } from '../ui/select';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
+import { usePostCallJobs } from '@/contexts/PostCallJobsContext';
 import { useImportAudio, ImportResult } from '@/hooks/useImportAudio';
 import { useRouter } from 'next/navigation';
 import { useSidebar } from '../Sidebar/SidebarProvider';
 import { LANGUAGES } from '@/constants/languages';
 import { useTranscriptionModels, ModelOption } from '@/hooks/useTranscriptionModels';
+import { tNow, useI18n } from '@/i18n';
 
 
 interface ImportAudioDialogProps {
@@ -70,8 +75,10 @@ export function ImportAudioDialog({
   preselectedFile,
   onComplete,
 }: ImportAudioDialogProps) {
+  const { t } = useI18n();
   const router = useRouter();
   const { refetchMeetings } = useSidebar();
+  const recording = usePostCallJobs()?.snapshot?.recording;
   const { selectedLanguage, transcriptModelConfig } = useConfig();
 
   const [title, setTitle] = useState('');
@@ -83,6 +90,7 @@ export function ImportAudioDialog({
   // Do NOT initialize from the `open` prop: if the component mounts with open=true
   // (e.g. drag-drop path), we still need the initialization effect to run.
   const prevOpenRef = useRef(false);
+  const background = useRef(false);
 
   // Use centralized model fetching hook
   const {
@@ -95,17 +103,19 @@ export function ImportAudioDialog({
   } = useTranscriptionModels(transcriptModelConfig);
 
   const handleImportComplete = useCallback((result: ImportResult) => {
-    toast.success(`Import complete! ${result.segments_count} segments created.`);
+    toast.success(tNow('importing.importCompleteToast', { count: result.segments_count }));
 
-    // Refresh meetings list then navigate to the imported meeting
+    // A background import can resume as Stop opens the just-recorded
+    // meeting. Never navigate away from that handoff on its behalf.
     refetchMeetings();
     onComplete?.();
+    if (!open) return;
     onOpenChange(false);
-    router.push(`/meeting-details?id=${result.meeting_id}`);
-  }, [router, refetchMeetings, onComplete, onOpenChange]);
+    if (!recording && !background.current) router.push(`/meeting-details?id=${result.meeting_id}`);
+  }, [router, refetchMeetings, onComplete, onOpenChange, open, recording]);
 
   const handleImportError = useCallback((error: string) => {
-    toast.error('Import failed', { description: error });
+    toast.error(tNow('importing.importFailed'), { description: error });
   }, []);
 
   const {
@@ -130,9 +140,10 @@ export function ImportAudioDialog({
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = open;
+    if (isProcessing && (!open || recording)) background.current = true;
 
     // Only initialize when transitioning from closed (false) to open (true)
-    if (open && !wasOpen) {
+    if (open && !wasOpen && !isProcessing) {
       reset();
       resetSelection();
       setTitle('');
@@ -152,7 +163,7 @@ export function ImportAudioDialog({
       // Fetch available models using centralized hook
       fetchModels();
     }
-  }, [open, preselectedFile, selectedLanguage, transcriptModelConfig, reset, resetSelection, validateFile, fetchModels]);
+  }, [open, isProcessing, recording, preselectedFile, selectedLanguage, transcriptModelConfig, reset, resetSelection, validateFile, fetchModels]);
 
   // Update title when fileInfo changes
   useEffect(() => {
@@ -187,6 +198,7 @@ export function ImportAudioDialog({
   const handleStartImport = async () => {
     if (!fileInfo) return;
 
+    background.current = false;
     await startImport(
       fileInfo.path,
       title || fileInfo.filename,
@@ -198,69 +210,45 @@ export function ImportAudioDialog({
 
   const handleCancel = async () => {
     if (isProcessing) {
-      await cancelImport();
-      toast.info('Import cancelled');
+      if (!(await cancelImport())) return;
+      toast.info(tNow('importing.importCancelled'));
     }
     onOpenChange(false);
   };
 
-  // Prevent closing during processing
-  const handleOpenChange = (newOpen: boolean) => {
-    if (!newOpen && isProcessing) {
-      return;
-    }
-    onOpenChange(newOpen);
-  };
-
-  const handleEscapeKeyDown = (event: KeyboardEvent) => {
-    if (isProcessing) {
-      event.preventDefault();
-    }
-  };
-
-  const handleInteractOutside = (event: Event) => {
-    if (isProcessing) {
-      event.preventDefault();
-    }
-  };
-
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent
-        className="sm:max-w-[500px]"
-        onEscapeKeyDown={handleEscapeKeyDown}
-        onInteractOutside={handleInteractOutside}
-      >
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-[500px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {isProcessing ? (
               <>
                 <Spinner className="h-5 w-5 text-af-accent" />
-                Importing Audio...
+                {t('importing.importingAudio')}
               </>
             ) : error ? (
               <>
                 <AlertCircle className="h-5 w-5 text-af-danger" />
-                Import Failed
+                {t('importing.importFailedTitle')}
               </>
             ) : status === 'complete' ? (
               <>
                 <CheckCircle2 className="h-5 w-5 text-af-success" />
-                Import Complete
+                {t('importing.importCompleteTitle')}
               </>
             ) : (
               <>
                 <Upload className="h-5 w-5 text-af-accent" />
-                Import Audio File
+                {t('importing.importAudioFileTitle')}
               </>
             )}
           </DialogTitle>
           <DialogDescription>
             {isProcessing
-              ? progress?.message || 'Processing audio...'
+              ? t('importing.importRunsInBackground')
               : error
-              ? 'An error occurred during import'
-              : 'Import an audio file to create a new meeting with transcripts'}
+              ? t('importing.importErrorDescription')
+              : t('importing.importDialogDescription')}
           </DialogDescription>
         </DialogHeader>
 
@@ -290,19 +278,20 @@ export function ImportAudioDialog({
 
                   {/* Editable title */}
                   <div className="space-y-1">
-                    <label className="text-sm font-medium text-af-text-2">Meeting Title</label>
+                    <label className="text-sm font-medium text-af-text-2">{t('importing.meetingTitle')}</label>
                     <Input
                       value={title}
+                      aria-label={t('importing.meetingTitle')}
                       onChange={(e) => {
                         setTitle(e.target.value);
                         setTitleModifiedByUser(true);
                       }}
-                      placeholder="Enter meeting title"
+                      placeholder={t('importing.enterMeetingTitle')}
                     />
                   </div>
 
                   <Button variant="outline" size="sm" onClick={handleSelectFile} className="w-full">
-                    Choose Different File
+                    {t('importing.chooseDifferentFile')}
                   </Button>
                 </div>
               ) : (
@@ -312,12 +301,12 @@ export function ImportAudioDialog({
                     {status === 'validating' ? (
                       <>
                         <Spinner className="h-4 w-4 mr-2 " />
-                        Validating...
+                        {t('importing.validating')}
                       </>
                     ) : (
                       <>
                         <Upload className="h-4 w-4 mr-2" />
-                        Select Audio File
+                        {t('importing.selectAudioFile')}
                       </>
                     )}
                   </Button>
@@ -332,7 +321,7 @@ export function ImportAudioDialog({
                     onClick={() => setShowAdvanced(!showAdvanced)}
                     className="w-full flex items-center justify-between p-3 text-sm font-medium text-af-text-2 hover:bg-af-panel-2"
                   >
-                    <span>Advanced Options</span>
+                    <span>{t('importing.advancedOptions')}</span>
                     {showAdvanced ? (
                       <ChevronUp className="h-4 w-4" />
                     ) : (
@@ -347,16 +336,16 @@ export function ImportAudioDialog({
                         <div className="space-y-2">
                           <div className="flex items-center gap-2">
                             <Globe className="h-4 w-4 text-muted-foreground" />
-                            <span className="text-sm font-medium">Language</span>
+                            <span className="text-sm font-medium">{t('importing.language')}</span>
                           </div>
                           <Select value={selectedLang} onValueChange={setSelectedLang}>
-                            <SelectTrigger className="w-full">
-                              <SelectValue placeholder="Select language" />
+                            <SelectTrigger className="w-full" aria-label={t('importing.language')}>
+                              <SelectValue placeholder={t('importing.selectLanguage')} />
                             </SelectTrigger>
                             <SelectContent className="max-h-60">
                               {LANGUAGES.map((lang) => (
                                 <SelectItem key={lang.code} value={lang.code}>
-                                  {lang.name}
+                                  {t(lang.labelKey)}
                                 </SelectItem>
                               ))}
                             </SelectContent>
@@ -366,10 +355,10 @@ export function ImportAudioDialog({
                         <div className="space-y-2">
                           <div className="flex items-center gap-2">
                             <Globe className="h-4 w-4 text-muted-foreground" />
-                            <span className="text-sm font-medium">Language</span>
+                            <span className="text-sm font-medium">{t('importing.language')}</span>
                           </div>
                           <p className="text-xs text-muted-foreground">
-                            Language selection isn't supported for Parakeet. It always uses automatic detection.
+                            {t('importing.parakeetLanguageNote')}
                           </p>
                         </div>
                       )}
@@ -379,15 +368,15 @@ export function ImportAudioDialog({
                         <div className="space-y-2">
                           <div className="flex items-center gap-2">
                             <Cpu className="h-4 w-4 text-muted-foreground" />
-                            <span className="text-sm font-medium">Model</span>
+                            <span className="text-sm font-medium">{t('importing.model')}</span>
                           </div>
                           <Select
                             value={selectedModelKey}
                             onValueChange={setSelectedModelKey}
                             disabled={loadingModels}
                           >
-                            <SelectTrigger className="w-full">
-                              <SelectValue placeholder={loadingModels ? 'Loading models...' : 'Select model'} />
+                            <SelectTrigger className="w-full" aria-label={t('importing.model')}>
+                              <SelectValue placeholder={loadingModels ? t('importing.loadingModels') : t('importing.selectModel')} />
                             </SelectTrigger>
                             <SelectContent>
                               {availableModels.map((model) => (
@@ -413,25 +402,24 @@ export function ImportAudioDialog({
           {isProcessing && progress && (
             <div className="space-y-2">
               <div className="relative">
-                <div className="w-full bg-af-hover rounded-full h-3">
-                  <div
-                    className="bg-af-accent h-3 rounded-full transition-all duration-300 ease-out"
-                    style={{ width: `${Math.min(progress.progress_percentage, 100)}%` }}
-                  />
-                </div>
+                <Progress aria-label="Import progress" value={progress.progress_percentage} className="h-2" />
                 <div className="flex justify-between text-xs text-af-text-2 mt-1">
                   <span>{progress.stage}</span>
                   <span>{Math.round(progress.progress_percentage)}%</span>
                 </div>
               </div>
-              <p className="text-sm text-muted-foreground text-center">{progress.message}</p>
+              <p className="text-sm text-muted-foreground text-center">
+                {recording && progress.stage !== 'saving' && progress.stage !== 'complete'
+                  ? 'Recording takes priority. Import resumes after Stop.'
+                  : progress.message}
+              </p>
             </div>
           )}
 
           {/* Error display */}
           {error && (
             <div className="bg-af-danger/10 border border-af-danger/35 rounded-lg p-3">
-              <p className="text-sm text-af-danger">{error}</p>
+              <p className="whitespace-pre-wrap text-sm text-af-danger [overflow-wrap:anywhere]">{error}</p>
             </div>
           )}
         </div>
@@ -440,7 +428,7 @@ export function ImportAudioDialog({
           {!isProcessing && !error && (
             <>
               <Button variant="outline" onClick={() => onOpenChange(false)}>
-                Cancel
+                {t('common.cancel')}
               </Button>
               <Button
                 onClick={handleStartImport}
@@ -448,23 +436,27 @@ export function ImportAudioDialog({
                 disabled={!fileInfo}
               >
                 <Upload className="h-4 w-4 mr-2" />
-                Import
+                {t('importing.importAction')}
               </Button>
             </>
           )}
           {isProcessing && (
-            <Button variant="outline" onClick={handleCancel}>
-              <X className="h-4 w-4 mr-2" />
-              Cancel
-            </Button>
+            <>
+              <Button variant="outline" onClick={handleCancel}
+                disabled={progress?.stage === 'saving' || progress?.stage === 'complete'}>
+                <X className="h-4 w-4 mr-2" />
+                {t('importing.cancelImport')}
+              </Button>
+              <Button onClick={() => onOpenChange(false)}>{t('importing.backgroundImport')}</Button>
+            </>
           )}
           {error && (
             <>
               <Button variant="outline" onClick={() => onOpenChange(false)}>
-                Close
+                {t('common.close')}
               </Button>
               <Button onClick={reset} variant="outline">
-                Try Again
+                {t('importing.tryAgain')}
               </Button>
             </>
           )}

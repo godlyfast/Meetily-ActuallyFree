@@ -11,6 +11,8 @@ import { Document, Packer, Paragraph, HeadingLevel, TextRun } from 'docx';
 import { jsPDF } from 'jspdf';
 import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
+import type { MessageKey } from '@/i18n';
+import { tNow } from '@/i18n/translate';
 
 function sanitizeFilename(name: string): string {
   return (name || 'summary').replace(/[^\w\-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'summary';
@@ -154,12 +156,12 @@ function createJson(markdown: string, baseName: string): string {
 
 export type ExportFormat = 'markdown' | 'pdf' | 'docx' | 'json' | 'txt';
 
-const FORMAT_DETAILS: Record<ExportFormat, { extension: string; label: string }> = {
-  markdown: { extension: 'md', label: 'Markdown' },
-  pdf: { extension: 'pdf', label: 'PDF' },
-  docx: { extension: 'docx', label: 'Word document' },
-  json: { extension: 'json', label: 'JSON' },
-  txt: { extension: 'txt', label: 'Text' },
+const FORMAT_DETAILS: Record<ExportFormat, { extension: string; labelKey: MessageKey }> = {
+  markdown: { extension: 'md', labelKey: 'exportDoc.formatMarkdown' },
+  pdf: { extension: 'pdf', labelKey: 'exportDoc.formatPdf' },
+  docx: { extension: 'docx', labelKey: 'exportDoc.formatWordDocument' },
+  json: { extension: 'json', labelKey: 'exportDoc.formatJson' },
+  txt: { extension: 'txt', labelKey: 'exportDoc.formatText' },
 };
 
 export async function exportSummaryAs(
@@ -172,21 +174,23 @@ export async function exportSummaryAs(
   // the fs plugin; the webview only creates bytes and never starts a download.
   const destination = await save({
     defaultPath: `${sanitizeFilename(baseName)}.${details.extension}`,
-    filters: [{ name: details.label, extensions: [details.extension] }],
+    filters: [{ name: tNow(details.labelKey), extensions: [details.extension] }],
   });
   if (!destination) return false;
   const outputPath = destination.toLowerCase().endsWith(`.${details.extension}`)
     ? destination
     : `${destination}.${details.extension}`;
 
-  const encoder = new TextEncoder();
-  let bytes: Uint8Array;
-  if (format === 'pdf') bytes = createPdf(markdown);
-  else if (format === 'docx') bytes = await createDocx(markdown);
-  else if (format === 'txt') bytes = encoder.encode(markdownToPlainText(markdown));
-  else if (format === 'json') bytes = encoder.encode(createJson(markdown, baseName));
-  else bytes = encoder.encode(markdown);
-
-  await writeFile(outputPath, bytes);
+  await writeFile(outputPath, await encodeExport(format, markdown, baseName));
   return true;
+}
+
+/** Shared by the manual Save dialog and the automatic export worker. */
+export async function encodeExport(format: ExportFormat, markdown: string, baseName: string): Promise<Uint8Array> {
+  if (format === 'pdf') return createPdf(markdown);
+  if (format === 'docx') return createDocx(markdown);
+  const encoder = new TextEncoder();
+  if (format === 'txt') return encoder.encode(markdownToPlainText(markdown));
+  if (format === 'json') return encoder.encode(createJson(markdown, baseName));
+  return encoder.encode(markdown);
 }

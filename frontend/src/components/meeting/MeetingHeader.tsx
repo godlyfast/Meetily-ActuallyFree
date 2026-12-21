@@ -40,12 +40,13 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { GroupPicker } from '@/components/groups/GroupBits';
 import { RetranscribeDialog } from '@/components/MeetingDetails/RetranscribeDialog';
 import { useConfig } from '@/contexts/ConfigContext';
-import { formatDuration, parseDate } from '@/lib/dates';
+import { formatDuration, formatTime, formatWeekdayDate, parseDate } from '@/lib/dates';
 import { timeRange } from '@/lib/meeting-titles';
 import { deleteMeetings } from '@/lib/meeting-actions';
 import { useUserName } from '@/hooks/useUserName';
 import { isUnnamedSpeaker, isUserSpeaker } from '@/utils/speakerUtils';
 import { useDiarizationEngine } from '@/hooks/useDiarizationEngine';
+import { finished, statusText, usePostCallJobs } from '@/contexts/PostCallJobsContext';
 
 export interface MeetingHeaderProps {
   meetingId: string;
@@ -96,6 +97,9 @@ export function MeetingHeader({
   const [identifying, setIdentifying] = useState(false);
   const [diarizeAvailable, setDiarizeAvailable] = useState(false);
   const [enhanceOpen, setEnhanceOpen] = useState(false);
+  const jobs = usePostCallJobs();
+  const activeJob = jobs?.snapshot?.jobs.find(job => job.meetingId === meetingId && !finished(job));
+  const processing = identifying || !!activeJob || !!jobs?.admitting.has(meetingId);
 
   useEffect(() => {
     invoke<boolean>('diarization_models_available').then(setDiarizeAvailable).catch(() => setDiarizeAvailable(false));
@@ -104,7 +108,7 @@ export function MeetingHeader({
   const start = parseDate(createdAt);
   const end = start && durationSeconds ? new Date(start.getTime() + durationSeconds * 1000) : null;
   const when = start
-    ? `${start.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: start.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' })} · ${end ? timeRange(start, end) : start.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`
+    ? `${formatWeekdayDate(start, start.getFullYear() !== new Date().getFullYear())} · ${end ? timeRange(start, end) : formatTime(start)}`
     : null;
 
   const identify = useCallback(async () => {
@@ -130,28 +134,31 @@ export function MeetingHeader({
   }, [expected, isNemotron, meetingId, onTranscriptChanged]);
 
   return (
-    <header className="shrink-0 border-b border-af-border px-5 pb-3 pt-4">
-      <div className="flex items-start gap-3">
-        <div className="min-w-0 flex-1">
-          <EditableTitle value={title} onCommit={onRename} label="Meeting title" />
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-af-text-3">
+    <header className="shrink-0 border-b border-af-border px-4 py-2.5 pane-md:px-6 pane-md:py-3">
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1">
+        <div className="contents">
+          <EditableTitle value={title} onCommit={onRename} label="Meeting title" className="pane-md:text-xl" />
+          <div className="col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-af-text-3">
             {when && <span className="tabular-nums">{when}</span>}
             {durationSeconds ? <span className="tabular-nums">{formatDuration(durationSeconds)}</span> : null}
             <GroupPicker value={groupId} onChange={onGroupChange} placeholder="Add to group" />
+            {activeJob && <span className="text-af-accent">
+              {statusText[activeJob.status]}{activeJob.started ? ` · ${activeJob.progress}%` : ''}
+            </span>}
           </div>
           {people.length > 0 && (
-            <ul aria-label="People in this meeting" className="-ml-1 mt-2 flex flex-wrap items-center gap-0.5">
+            <ul aria-label="People in this meeting" className="col-span-full -ml-1 flex min-w-0 items-center gap-1 overflow-x-auto px-1 py-1">
               {people.map((label) => {
                 const unnamed = isUnnamedSpeaker(label);
                 return (
-                  <li key={label}>
+                  <li key={label} className="flex min-w-[4.25rem]">
                     <button
                       type="button"
                       onClick={(event) => onPersonClick(label, event.currentTarget)}
                       aria-label={isUserSpeaker(label) ? 'You' : label}
-                      title={unnamed ? 'Review lines or name this speaker' : undefined}
+                      title={unnamed ? 'Review lines or name this speaker' : label}
                       className={cn(
-                        'inline-flex h-7 max-w-[14rem] items-center gap-1.5 rounded-full py-0.5 pl-0.5 pr-2.5 text-[13px] transition-colors hover:bg-af-hover',
+                        'inline-flex h-7 min-w-0 max-w-[14rem] items-center gap-1.5 rounded-full bg-af-panel-2 py-0.5 pl-0.5 pr-2.5 text-xs font-medium hover:bg-af-active',
                         unnamed ? 'text-af-text-3 hover:text-af-text-2' : 'text-af-text-2 hover:text-af-text',
                       )}
                     >
@@ -170,7 +177,7 @@ export function MeetingHeader({
             </ul>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="col-start-2 row-start-1 flex shrink-0 items-center gap-1.5">
           {identifying && (
             <span className="mr-1 flex items-center gap-1.5 text-xs text-af-text-3">
               <Spinner size={13} /> Identifying…
@@ -208,16 +215,16 @@ export function MeetingHeader({
                     setExpected('');
                     setIdentifyOpen(true);
                   }}
-                  disabled={identifying}
+                  disabled={processing}
                 >
                   <Users />
                   Identify speakers again
                 </DropdownMenuItem>
               )}
               {folderPath && (
-                <DropdownMenuItem onSelect={() => setEnhanceOpen(true)}>
+                <DropdownMenuItem disabled={processing} onSelect={() => setEnhanceOpen(true)}>
                   <Wand2 />
-                  Enhance transcript
+                  {activeJob ? 'In transcription queue' : 'Enhance transcript'}
                 </DropdownMenuItem>
               )}
               <DropdownMenuSeparator />
@@ -302,11 +309,11 @@ export function MeetingHeader({
 
       {folderPath && (
         <RetranscribeDialog
+          key={meetingId}
           open={enhanceOpen}
           onOpenChange={setEnhanceOpen}
           meetingId={meetingId}
           meetingFolderPath={folderPath}
-          onComplete={() => void onTranscriptChanged()}
         />
       )}
     </header>

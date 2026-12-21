@@ -32,6 +32,9 @@ pub enum ReconnectResult {
 
 /// Simplified recording manager that coordinates all audio components
 pub struct RecordingManager {
+    /// Identifies this capture across WebView reloads. The saved SQLite
+    /// meeting gets its own ID when Stop commits the transcript.
+    pub(super) recording_id: String,
     state: Arc<RecordingState>,
     stream_manager: AudioStreamManager,
     pipeline_manager: AudioPipelineManager,
@@ -56,6 +59,7 @@ impl RecordingManager {
         let (device_monitor, device_event_receiver) = AudioDeviceMonitor::new();
 
         Self {
+            recording_id: format!("meeting-{}", uuid::Uuid::new_v4()),
             state,
             stream_manager,
             pipeline_manager,
@@ -155,6 +159,7 @@ impl RecordingManager {
         ) {
             self.state.stop_recording();
             self.state.cleanup();
+            self.recording_saver.abort_start().await;
             return Err(error);
         }
         self.recording_saver.set_device_info(
@@ -172,7 +177,18 @@ impl RecordingManager {
         } else {
             None
         };
-        self.stream_manager.start_streams_with_per_app(microphone_device.clone(), system_device.clone(), per_app_opt, None).await?;
+        if let Err(error) = self.stream_manager.start_streams_with_per_app(
+            microphone_device.clone(), system_device.clone(), per_app_opt, None,
+        ).await {
+            // A chosen-app stream can fail after the mic opened. Retire it,
+            // join the pipeline and close its saver before Start releases live
+            // priority. No successful recording exists to receive a later Stop.
+            if let Err(cleanup) = self.stop_streams_and_force_flush().await {
+                error!("Failed to shut down partial capture after a startup error: {cleanup}");
+            }
+            self.recording_saver.abort_start().await;
+            return Err(error);
+        }
 
         // Start device monitoring to detect disconnects (skip system device monitoring if per-app)
         #[cfg(not(target_os = "linux"))]

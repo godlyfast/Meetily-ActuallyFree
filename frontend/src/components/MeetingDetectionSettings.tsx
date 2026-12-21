@@ -3,11 +3,13 @@
 import { useEffect, useState } from "react"
 import { Switch } from "./ui/switch"
 import { Badge } from "./ui/badge"
+import { Input } from "./ui/input"
 import { invoke } from "@tauri-apps/api/core"
 import { Radar, Workflow } from "lucide-react"
 import { toast } from "sonner"
 import { useLabs } from "@/hooks/useLabs"
 import { setLabsFeature } from "@/lib/labs-features"
+import { tNow, useI18n } from "@/i18n"
 
 interface MeetingDetectionSettings {
   enabled: boolean;
@@ -18,11 +20,11 @@ interface MeetingDetectionSettings {
 }
 
 /**
- * Meeting Detection settings panel. Watches running processes for meeting apps
- * (Zoom / Teams / Slack / Webex / Discord / …) and prompts to start recording.
+ * Meeting Detection settings panel. Native detection owns the platform signal.
  * Fully on-device. Persisted install-locally via Rust.
  */
 export function MeetingDetectionSettings() {
+  const { t } = useI18n();
   const [md, setMd] = useState<MeetingDetectionSettings | null>(null);
   const [ignoredInput, setIgnoredInput] = useState('');
   const { labs } = useLabs();
@@ -55,61 +57,68 @@ export function MeetingDetectionSettings() {
       await setLabsFeature('meetingAutomation', value);
       if (value && md && !md.enabled) setMd({ ...md, enabled: true });
     } catch (error) {
-      toast.error('Could not change meeting automation', { description: error instanceof Error ? error.message : String(error) });
+      toast.error(tNow('labs.couldNotChangeAutomation'), { description: error instanceof Error ? error.message : String(error) });
     } finally {
       setAutomationBusy(false);
     }
   };
 
   if (!md) {
-    return <div className="max-w-2xl mx-auto p-6 text-af-text-3">Loading…</div>;
+    return <div className="max-w-2xl mx-auto p-6 text-af-text-3">{t('common.loading')}</div>;
   }
 
   return (
     <div className="space-y-6">
       <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
-        <div className="flex items-center justify-between">
-          <div>
-            <h3 className="text-[15px] font-semibold text-af-text mb-2 flex items-center gap-2">
-              <Radar className="w-5 h-5 text-af-accent" />
-              Meeting Detection
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h3 className="mb-1 flex items-center gap-2 text-[15px] font-semibold text-af-text">
+              <Radar className="h-5 w-5 shrink-0 text-af-accent" />
+              <label htmlFor="meeting-detection">{t('labs.meetingDetectionTitle')}</label>
             </h3>
-            <p className="text-sm text-af-text-2">
-              Watch for meeting apps (Zoom, Teams, Slack, Webex, Discord…) and prompt you to start
-              recording when one starts. Runs entirely on-device — no network, no telemetry.
+            <p id="meeting-detection-help" className="text-[13px] leading-relaxed text-af-text-3">
+              {t('labs.meetingDetectionDescription')}
             </p>
           </div>
-          <Switch checked={md.enabled} onCheckedChange={(v) => saveMd({ ...md, enabled: v })} />
+          <Switch
+            id="meeting-detection"
+            aria-describedby="meeting-detection-help"
+            checked={md.enabled}
+            onCheckedChange={(v) => saveMd({ ...md, enabled: v })}
+          />
         </div>
 
         {md.enabled && (
           <div className="mt-5 space-y-4">
             <div className="flex items-center justify-between gap-4">
-              <label className="text-sm text-af-text-2">Check every</label>
+              <label htmlFor="detection-interval" className="text-sm text-af-text-2">{t('labs.checkEvery')}</label>
               <div className="flex items-center gap-2">
-                <input
+                <Input
+                  id="detection-interval"
+                  aria-describedby="detection-unit"
                   type="number"
                   min={3}
                   max={3600}
                   value={md.interval_secs}
                   onChange={(e) => setMd({ ...md, interval_secs: Number(e.target.value) || 15 })}
                   onBlur={() => saveMd({ ...md, interval_secs: Math.min(3600, Math.max(3, md.interval_secs || 15)) })}
-                  className="w-20 rounded-lg border border-af-border px-2 py-1 text-sm focus:border-af-accent/40 focus:outline-none"
+                  className="w-20 bg-af-panel tabular-nums"
                 />
-                <span className="text-sm text-af-text-3">seconds</span>
+                <span id="detection-unit" className="text-sm text-af-text-3">{t('labs.seconds')}</span>
               </div>
             </div>
 
             <div className="flex items-center justify-between gap-4">
-              <label className="text-sm text-af-text-2">Also send a system notification</label>
-              <Switch checked={md.notify} onCheckedChange={(v) => saveMd({ ...md, notify: v })} />
+              <label htmlFor="detection-notify" className="text-sm text-af-text-2">{t('labs.alsoSendNotification')}</label>
+              <Switch id="detection-notify" checked={md.notify} onCheckedChange={(v) => saveMd({ ...md, notify: v })} />
             </div>
 
             <div>
-              <label className="text-sm text-af-text-2 block mb-1">
-                Ignore these apps (comma-separated)
+              <label htmlFor="detection-ignored-apps" className="mb-1 block text-sm text-af-text-2">
+                {t('labs.ignoreApps')}
               </label>
-              <input
+              <Input
+                id="detection-ignored-apps"
                 type="text"
                 value={ignoredInput}
                 onChange={(e) => setIgnoredInput(e.target.value)}
@@ -122,11 +131,14 @@ export function MeetingDetectionSettings() {
                       .filter(Boolean),
                   })
                 }
-                placeholder="e.g. obs64, teamviewer"
-                className="w-full rounded-lg border border-af-border px-3 py-2 text-sm focus:border-af-accent/40 focus:outline-none"
+                placeholder={t('labs.ignoreAppsPlaceholder', { apps: 'obs64, teamviewer' })}
+                className="bg-af-panel"
               />
+              <p className="mt-2 text-xs leading-relaxed text-af-text-3 [overflow-wrap:anywhere]">
+                {t('labs.watchedApps', { apps: md.meeting_apps.join(', ') })}
+              </p>
               <p className="text-xs text-af-text-3 mt-1">
-                Watched apps: {md.meeting_apps.join(', ')}
+                {t('labs.browserDetection', { apps: 'chrome.exe, msedge.exe, firefox.exe' })}
               </p>
             </div>
           </div>
@@ -139,19 +151,18 @@ export function MeetingDetectionSettings() {
         </span>
         <div className="min-w-0 flex-1">
           <h3 className="flex items-center gap-2 text-[15px] font-semibold text-af-text">
-            Start and stop recordings automatically
-            <Badge variant="accent" size="xs">Labs</Badge>
+            {t('labs.startStopAutomatically')}
+            <Badge variant="accent" size="xs">{t('labs.badgeLabs')}</Badge>
           </h3>
           <p className="mt-0.5 text-[13px] leading-relaxed text-af-text-3">
-            Instead of prompting, record a detected call once it uses your microphone or camera, and stop and save when it
-            ends. Recordings you start yourself are never stopped.
+            {t('labs.startStopAutomaticallyDescription')}
           </p>
         </div>
         <Switch
           checked={labs.meetingAutomation}
           disabled={automationBusy}
           onCheckedChange={(value) => void setAutomation(value)}
-          aria-label="Start and stop recordings automatically"
+          aria-label={t('labs.startStopAutomatically')}
           className="mt-1 shrink-0"
         />
       </div>

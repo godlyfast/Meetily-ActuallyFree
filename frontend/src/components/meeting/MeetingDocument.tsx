@@ -50,6 +50,7 @@ import { readCommittedExtraction, syncMeetingActionItems, type TranscriptLine } 
 import { completeSummaryMarkdown } from '@/lib/summary-markdown';
 import type { SummarySnapshot, SummaryStatus } from '@/lib/summary-watch';
 import { labelForCode } from '@/lib/summary-languages';
+import type { TemplateInfo } from '@/lib/summary-templates';
 import { readMeetingSummaryLanguage, saveMeetingSummaryLanguage } from '@/lib/summary-language-preferences';
 
 export interface MeetingDocumentProps {
@@ -73,10 +74,11 @@ export interface MeetingDocumentProps {
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
   onSaveModelConfig: (config?: ModelConfig) => Promise<void>;
-  templates: Array<{ id: string; name: string; description: string }>;
+  templates: TemplateInfo[];
   selectedTemplate: string;
   onTemplateSelect: (id: string, name: string) => void;
-  onManageTemplates: () => void;
+  onRetryTemplates?: () => void;
+  onManageTemplates: (opener: HTMLButtonElement) => void;
   /** Prefill for the regenerate dialog, e.g. after a speaker rename. */
   regenerateRequest: { open: boolean; context: string; reason?: string } | null;
   onRegenerateRequestHandled: () => void;
@@ -87,8 +89,8 @@ const SUGGESTIONS = ['Focus on decisions and owners', 'Keep it to five bullets',
 function SectionTitle({ icon: Icon, children, aside }: { icon: typeof FileText; children: React.ReactNode; aside?: React.ReactNode }) {
   return (
     <div className="mb-2 flex items-center justify-between gap-3">
-      <h2 className="flex items-center gap-2 text-[13px] font-semibold text-af-text">
-        <Icon className="h-4 w-4 text-af-text-3" />
+      <h2 className="flex items-center gap-2 text-sm font-semibold text-af-text">
+        <Icon className="h-4 w-4 text-af-accent" />
         {children}
       </h2>
       {aside}
@@ -143,7 +145,7 @@ export function MeetingDocument(props: MeetingDocumentProps) {
   return (
     <Tabs value={tab} onValueChange={(value) => setTab(value as 'notes' | 'ask')} className="flex h-full min-h-0 flex-col">
       <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-af-border px-4">
-        <TabsList className="h-8">
+        <TabsList className="h-8" aria-label="Meeting tools">
           <TabsTrigger value="notes" className="text-xs">
             <NotebookPen className="!size-3.5" />
             Notes
@@ -198,6 +200,7 @@ function NotesTab({
   templates,
   selectedTemplate,
   onTemplateSelect,
+  onRetryTemplates,
   onManageTemplates,
   regenerateRequest,
   onRegenerateRequestHandled,
@@ -294,6 +297,7 @@ function NotesTab({
   const hasSummary = !!aiSummary && !!markdown.trim();
 
   // ---- Summary options (model, template, language) -------------------------
+  const optionsButton = useRef<HTMLButtonElement>(null);
   const [language, setLanguage] = useState<string | null>(null);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -318,7 +322,8 @@ function NotesTab({
       toast.error('Could not save the summary language');
     }
   };
-  const templateName = templates.find((template) => template.id === selectedTemplate)?.name ?? 'Standard';
+  const template = templates.find(t => t.id === selectedTemplate);
+  const templateName = template ? `${template.name}${template.isDefault ? ' (default)' : ''}` : 'Saved default';
   const modelLabel = modelConfig?.model ? modelConfig.model : 'No model';
   const languageLabel = language ? labelForCode(language) : 'Auto language';
 
@@ -349,7 +354,7 @@ function NotesTab({
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-3xl space-y-8 px-10 pb-16 pt-6">
+      <div className="mx-auto max-w-3xl space-y-6 pb-16 pl-10 pr-5 pt-4 pane-md:pt-5">
         <YourNotes key={meetingId} meetingId={meetingId} visible={visible} />
 
         {/* Action items */}
@@ -389,14 +394,14 @@ function NotesTab({
         <section>
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
-              <h2 className="flex items-center gap-2 text-[13px] font-semibold text-af-text">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-af-text">
                 <Sparkles className="h-4 w-4 text-af-accent" />
                 AI summary
                 {userEdited && hasSummary && (
                   <span className="rounded-full bg-af-panel-2 px-1.5 py-0.5 text-[10px] font-medium text-af-text-3">Edited</span>
                 )}
               </h2>
-              <p className="mt-0.5 truncate text-[11px] text-af-text-4">
+              <p className="mt-0.5 truncate text-[11px] text-af-text-4" title={`Template for the next summary: ${templateName}`}>
                 {modelLabel} · {templateName} · {languageLabel}
               </p>
             </div>
@@ -404,7 +409,7 @@ function NotesTab({
               <SaveIndicator state={summarySaver.state} />
               <Popover>
                 <PopoverTrigger asChild>
-                  <Button variant="ghost" size="sm" className="h-7 px-2 text-xs">
+                  <Button ref={optionsButton} variant="ghost" size="sm" className="h-7 px-2 text-xs">
                     <Settings2 />
                     Options
                     <ChevronDown className="!size-3" />
@@ -426,19 +431,33 @@ function NotesTab({
                   </div>
                   <div className="space-y-1">
                     <span className="text-[11px] text-af-text-3">Template</span>
-                    <Select value={selectedTemplate} onValueChange={(id) => onTemplateSelect(id, templates.find((t) => t.id === id)?.name ?? id)}>
-                      <SelectTrigger className="h-8 text-xs">
-                        <SelectValue placeholder="Standard" />
+                    <Select
+                      value={selectedTemplate}
+                      disabled={!templates.length || !!onRetryTemplates}
+                      onValueChange={(id) => onTemplateSelect(id, templates.find((t) => t.id === id)?.name ?? id)}
+                    >
+                      <SelectTrigger className="h-8 text-xs" aria-label="Template for this meeting">
+                        <SelectValue placeholder="Saved default" />
                       </SelectTrigger>
-                      <SelectContent>
-                        {templates.map((template) => (
-                          <SelectItem key={template.id} value={template.id}>
-                            {template.name}
+                      <SelectContent className="max-w-[min(22rem,calc(100vw-2rem))]">
+                        {templates.map((item) => (
+                          <SelectItem key={item.id} value={item.id} className="[overflow-wrap:anywhere]">
+                            {item.name}{item.isDefault && ' (default)'}
                           </SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
-                    <button type="button" onClick={onManageTemplates} className="text-[11px] text-af-accent hover:underline">
+                    {onRetryTemplates && (
+                      <p role="alert" className="text-xs text-af-danger">
+                        Could not load templates. <button type="button" className="underline" onClick={onRetryTemplates}>Retry</button>
+                      </p>
+                    )}
+                    {/* The popover unmounts when the manager opens. Return focus to its persistent trigger. */}
+                    <button
+                      type="button"
+                      onClick={() => { if (optionsButton.current) onManageTemplates(optionsButton.current); }}
+                      className="text-[11px] text-af-accent hover:underline"
+                    >
                       Create or edit templates…
                     </button>
                   </div>
@@ -533,7 +552,7 @@ function NotesTab({
                 <Sparkles className="h-4 w-4" />
               </span>
               <p className="text-sm font-medium text-af-text">{hasTranscript ? 'No summary yet' : 'Nothing to summarize yet'}</p>
-              <p className="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-af-text-3">
+              <p className="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-af-text-3 [overflow-wrap:anywhere]">
                 {hasTranscript
                   ? `Uses ${modelLabel} with the ${templateName} template. Action items it finds are added to the list above.`
                   : 'A summary can be written once the meeting has a transcript.'}

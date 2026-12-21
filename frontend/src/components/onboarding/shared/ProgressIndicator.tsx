@@ -1,5 +1,6 @@
 import React from 'react';
-import { Check, Lock, Download, CheckCircle2, BrainCircuit } from 'lucide-react';
+import { Check, Lock, Download, Mic, User, BrainCircuit } from 'lucide-react';
+import { useI18n } from '@/i18n';
 
 interface ProgressIndicatorProps {
   current: number;
@@ -7,55 +8,57 @@ interface ProgressIndicatorProps {
   onStepClick?: (step: number) => void;
 }
 
-const stepIcons = [
-  Lock,         // 1. Welcome
-  BrainCircuit, // 2. Setup Overview
-  Download,     // 3. Download Progress
-  // Step 4 (Permissions) doesn't need icon - auto-skipped on non-macOS
-];
+const steps = [
+  { label: 'onboarding.stepWelcome', icon: Lock },
+  { label: 'onboarding.stepOverview', icon: BrainCircuit },
+  { label: 'onboarding.stepDownloads', icon: Download },
+  { label: 'onboarding.stepName', icon: User },
+  { label: 'onboarding.stepAudio', icon: Mic },
+] as const;
 
 export function ProgressIndicator({ current, total, onStepClick }: ProgressIndicatorProps) {
+  const { t } = useI18n();
   const visibleSteps = Array.from({ length: total }, (_, i) => i + 1);
 
   return (
-    <div className="mb-8">
+    <div role="group" aria-label={t('onboarding.setupSteps')}>
       <div className="flex items-center justify-center gap-2">
         {visibleSteps.map((step, index) => {
           const isActive = step === current;
           const isCompleted = step < current;
           const isClickable = isCompleted && onStepClick;
-          const StepIcon = stepIcons[step - 1] || CheckCircle2;
+          const StepIcon = steps[index]?.icon ?? Check;
+          const label = t('onboarding.progressStep', { number: step, total });
 
           return (
             <React.Fragment key={step}>
               {/* Step Circle */}
               <button
+                aria-label={label}
+                aria-current={isActive ? 'step' : undefined}
                 onClick={() => isClickable && onStepClick(step)}
                 disabled={!isClickable}
-                className={`relative flex items-center justify-center transition-all duration-300 ${
+                 title={steps[index] ? t(steps[index].label) : label}
+                className={`flex h-8 w-8 items-center justify-center rounded-full ${
                   isCompleted
-                    ? 'w-7 h-7 bg-af-success rounded-full'
+                    ? 'bg-af-success/10 text-af-success'
                     : isActive
-                      ? 'w-8 h-8 bg-af-elevated rounded-full'
-                      : 'w-6 h-6 bg-af-hover rounded-full'
-                } ${isClickable ? 'cursor-pointer hover:scale-110 hover:shadow-md' : 'cursor-default'}`}
+                      ? 'bg-af-accent text-af-on-accent'
+                      : 'bg-af-hover text-af-text-3'
+                } ${isClickable ? 'hover:bg-af-success/20' : 'cursor-default'}`}
               >
                 {isCompleted ? (
-                  <Check className="w-4 h-4 text-white" />
+                  <Check className="h-4 w-4" />
                 ) : (
-                  <StepIcon
-                    className={`transition-all duration-300 ${
-                      isActive ? 'w-4 h-4 text-white' : 'w-3 h-3 text-af-text-2'
-                    }`}
-                  />
+                  <StepIcon className="h-4 w-4" />
                 )}
               </button>
 
               {/* Connector Line */}
               {index < visibleSteps.length - 1 && (
                 <div
-                  className={`h-0.5 w-6 transition-all duration-300 ${
-                    isCompleted ? 'bg-af-success' : 'bg-af-hover'
+                  className={`h-0.5 w-6 transition-colors duration-150 ${
+                    isCompleted ? 'bg-af-success' : 'bg-af-border-strong'
                   }`}
                 />
               )}

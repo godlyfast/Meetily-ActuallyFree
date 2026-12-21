@@ -6,7 +6,7 @@
 
 ## This fork
 
-This fork makes the Linux app faster on computers with an NVIDIA GPU. It follows [TylerBuza/Meetily-ActuallyFree](https://github.com/TylerBuza/Meetily-ActuallyFree), merged up to **v0.2.25**, on its default branch `linux-perf`; `main` mirrors upstream. It publishes no downloads. The table under **Download** links upstream's builds; build this fork yourself with the CUDA script below. Everything from **Download** on is upstream's README.
+This fork makes the Linux app faster on computers with an NVIDIA GPU. It follows [TylerBuza/Meetily-ActuallyFree](https://github.com/TylerBuza/Meetily-ActuallyFree), merged up to **v0.2.26**, on its default branch `linux-perf`; `main` mirrors upstream. It publishes no downloads. The table under **Download** links upstream's builds; build this fork yourself with the CUDA script below. Everything from **Download** on is upstream's README.
 
 ### What changes
 
@@ -42,7 +42,7 @@ frontend/scripts/build-linux-cuda.sh install ~/.local/share/meetily-cuda
 | Platform | Download | Choose this file |
 | --- | --- | --- |
 | Windows 10/11 x64 | [Windows release – Latest](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/latest) | **Universal setup `.exe`** for a new installation. Setup selects CUDA, Vulkan, or CPU. The separate updater is for existing installations. |
-| macOS 14.2+ · Apple Silicon (M1 or newer) | [macOS preview · v0.2.24](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.24-macos) | **ARM64 `.dmg`**. Drag the app to Applications and grant microphone and Audio Capture access. The preview is not notarized. |
+| macOS 14.2+ · Apple Silicon (M1 or newer) | [macOS preview · v0.2.25](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.25-macos) | **ARM64 `.dmg`**. Drag the app to Applications and grant microphone and Audio Capture access. The preview is not notarized. |
 | Linux x86_64 · PulseAudio or PipeWire with `pipewire-pulse` | [Linux preview · v0.2.24](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.24-linux-preview.1) | **CPU or Vulkan** `.deb` (Ubuntu 24.04 amd64) or `.AppImage` (compatible desktops). Start with CPU if unsure. |
 
 On first launch, download a transcription model, select your microphone and computer-audio source, and check the input meters. For offline summaries, download a local summary model too. Windows setup may show **Unknown publisher**; the in-app updater has its own cryptographic signature. Checksums are on each release page.
@@ -60,13 +60,15 @@ On first launch, download a transcription model, select your microphone and comp
 
 The workspace includes Midnight, Vanilla, and Charcoal themes. [See the live recording screen](docs/images/v0.2.18/live-recording.png) or [browse the meeting library](docs/images/v0.2.18/meeting-workspace.png) in the demo screenshots.
 
-**Platform-specific and experimental features:** Windows can capture several chosen apps; macOS supports one running app at a time. The Linux preview captures a selected output. Optional Labs settings include waveform scrubbing, Clean/Verbatim transcript views, Whisper silence filtering, and Windows Parakeet encoder acceleration via DirectML. On Windows, meeting detection can prompt you; optional automation requires an eligible mic or camera signal to start recording.
+**Platform-specific and experimental features:** Windows can capture several chosen apps; macOS supports one running app at a time. The Linux preview captures a selected output. Optional Labs settings include waveform scrubbing, Clean/Verbatim transcript views, Whisper silence filtering, and Windows Parakeet encoder acceleration via DirectML. In this source tree, [Windows meeting detection](docs/WINDOWS_MEETING_DETECTION.md) can prompt or optionally start recording when a watched app uses your microphone.
 
 ## What stays local?
 
 With local models installed, **recording, transcription, speaker labeling, and summarization can run offline**. Recordings, models, and the meeting database live on your device. No usage analytics are transmitted.
 
 For summaries, use the built-in local model runner or a local Ollama server. You can instead configure a cloud provider with your own key or use an installed, signed-in Claude Code CLI. Cloud transcription sends audio to the provider; cloud summaries send meeting text. External services have their own privacy terms and may charge. See the [privacy policy](PRIVACY_POLICY.md).
+
+In builds with **Settings → Assistant access**, you can [share selected meetings with a local MCP client](docs/LOCAL_MEETING_MCP.md). Access is off by default and expires automatically. The client may retain results or send them to a cloud model.
 
 Change where audio is saved under **Settings → Recording → Save Location**. The mixed recording (`audio.mp4`) and separate source tracks (`mic.mp4`, `system.mp4`) are distinct from the database that holds your meeting notes and transcripts.
 

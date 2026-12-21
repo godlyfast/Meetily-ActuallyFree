@@ -1,11 +1,99 @@
 use super::meeting_notes::{InitialMeetingNotes, MeetingNotesRepository};
 use crate::api::{TranscriptSearchResult, TranscriptSegment};
+use crate::audio::capture_source::CaptureSource;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use sqlx::{Connection, Error as SqlxError, SqlitePool};
 use tracing::{error, info};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
+
+/// Label-only input to post-call processing. No text or word alignment can
+/// influence a track decision. Equal times keep insertion order on reload.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct SpeakerTurn {
+    pub id: String,
+    pub audio_start_time: Option<f64>,
+    pub audio_end_time: Option<f64>,
+    pub speaker: Option<String>,
+    pub capture_source: Option<CaptureSource>,
+    pub speaker_edited: bool,
+}
+
+impl SpeakerTurn {
+    pub fn interval(&self) -> Option<(f64, f64)> {
+        let (start, end) = (self.audio_start_time?, self.audio_end_time?);
+        (start >= 0.0 && end.is_finite() && end > start).then_some((start, end))
+    }
+
+    /// A known track and the edit bit were introduced together. A name
+    /// automatically assigned in a previous pass is not a user override.
+    /// Older rows lack that distinction, so keep their custom labels.
+    pub fn keep_label(&self) -> bool {
+        if self.speaker_edited || self.capture_source.is_some() {
+            return self.speaker_edited;
+        }
+        let label = self.speaker.as_deref().unwrap_or_default().trim();
+        // Only exact generated components are replaceable; "Speaker Coach"
+        // could be someone's name.
+        !label.is_empty() && !label.split(" + ").all(|part| {
+            let lower = part.trim().to_ascii_lowercase();
+            matches!(lower.as_str(), "you" | "guest")
+                || lower.strip_prefix("speaker ").is_some_and(|n| {
+                    !n.is_empty() && n.bytes().all(|ch| ch.is_ascii_digit())
+                })
+        })
+    }
+}
+
+/// Half-open recording interval for speaker alignment only. ASR stores f64
+/// seconds and engines emit f32 seconds. Compare rounded milliseconds so
+/// touching endpoints and coverage thresholds agree across both native jobs.
+/// Never write these rounded values back to a transcript.
+#[derive(Clone, Copy)]
+pub(crate) struct TurnSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl TurnSpan {
+    pub fn of(row: &SpeakerTurn) -> Option<Self> {
+        let (start, end) = row.interval()?;
+        Self::seconds(start, end)
+    }
+
+    pub fn seconds(start: f64, end: f64) -> Option<Self> {
+        if !(start >= 0.0 && end.is_finite() && end > start) {
+            return None;
+        }
+        let start = (start * 1000.0).round() as u64;
+        let end = (end * 1000.0).round() as u64;
+        (end > start).then_some(Self { start, end })
+    }
+
+    pub fn duration(self) -> u64 {
+        self.end - self.start
+    }
+
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let start = self.start.max(other.start);
+        let end = self.end.min(other.end);
+        (end > start).then_some(Self { start, end })
+    }
+}
+
+pub(crate) async fn speaker_turns(
+    conn: &mut sqlx::SqliteConnection,
+    meeting_id: &str,
+) -> Result<Vec<SpeakerTurn>, SqlxError> {
+    sqlx::query_as(
+        "SELECT id, audio_start_time, audio_end_time, speaker, capture_source, speaker_edited
+         FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time, rowid",
+    )
+    .bind(meeting_id)
+    .fetch_all(conn)
+    .await
+}
 
 pub struct SavedTranscript {
     pub meeting_id: String,
@@ -64,24 +152,9 @@ impl TranscriptsRepository {
                 Some(offset) => timestamp_from_offset(recording_started_at, offset)?,
                 None => segment.timestamp.clone(),
             };
-            let result = sqlx::query(
-                // `speaker` must be persisted: the offline diarization pass
-                // finds the local user by matching the live "You" ranges, so
-                // omitting it here erased the user's identity from every
-                // meeting the moment it was saved.
-                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-            )
-            .bind(&transcript_id)
-            .bind(&meeting_id)
-            .bind(&segment.text)
-            .bind(timestamp)
-            .bind(segment.audio_start_time)
-            .bind(segment.audio_end_time)
-            .bind(segment.duration)
-            .bind(&segment.speaker)
-            .execute(&mut *transaction)
-            .await;
+            let result = insert_segment(
+                &mut transaction, &meeting_id, &transcript_id, &timestamp, segment,
+            ).await;
 
             if let Err(e) = result {
                 error!(
@@ -102,6 +175,7 @@ impl TranscriptsRepository {
         crate::database::repositories::person::PeopleRepository::link_named_speakers(
             &mut transaction,
             &meeting_id,
+            transcripts,
         )
         .await?;
 
@@ -147,12 +221,13 @@ impl TranscriptsRepository {
         let mut results: Vec<TranscriptSearchResult> = Vec::new();
 
         // 1. Transcript text matches — richest context (a snippet around the hit).
+        // The first match supplies each meeting's snippet, even when an index changes the join order.
         let transcript_rows = sqlx::query_as::<_, (String, String, String, String)>(
             "SELECT m.id, m.title, t.transcript, t.timestamp
              FROM meetings m
              JOIN transcripts t ON m.id = t.meeting_id
              WHERE LOWER(t.transcript) LIKE ?
-             ORDER BY m.updated_at DESC",
+             ORDER BY m.updated_at DESC, t.rowid",
         )
         .bind(&search_query)
         .fetch_all(pool)
@@ -259,6 +334,35 @@ impl TranscriptsRepository {
     }
 }
 
+/// Live capture uses temporary WebView IDs and wall-clock display times.
+/// Batch ASR already has final database IDs and reconstructed timestamps.
+pub(crate) async fn insert_segment(
+    conn: &mut sqlx::SqliteConnection,
+    meeting_id: &str,
+    id: &str,
+    timestamp: &str,
+    segment: &TranscriptSegment,
+) -> Result<(), SqlxError> {
+    sqlx::query(
+        "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time,
+             audio_end_time, duration, speaker, capture_source, speaker_edited)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(meeting_id)
+    .bind(&segment.text)
+    .bind(timestamp)
+    .bind(segment.audio_start_time)
+    .bind(segment.audio_end_time)
+    .bind(segment.duration)
+    .bind(&segment.speaker)
+    .bind(segment.capture_source)
+    .bind(segment.speaker_edited)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub(crate) fn timestamp_from_offset(
     recording_started_at: DateTime<Utc>,
     offset_seconds: f64,
@@ -326,13 +430,182 @@ fn matches_timestamp_shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::repositories::person::PeopleRepository;
+
+    // (meeting index, ANALYZE). Each case gets fresh planner statistics.
+    const SEARCH_LAYOUTS: [(bool, bool); 4] =
+        [(false, false), (false, true), (true, false), (true, true)];
+
+    async fn search_pool(indexed: bool, analyze: bool) -> sqlx::Result<SqlitePool> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        // Exercise both library layouts even when the embedded migrations include #72.
+        sqlx::query(if indexed {
+            "CREATE INDEX IF NOT EXISTS idx_transcripts_meeting_id ON transcripts(meeting_id)"
+        } else {
+            "DROP INDEX IF EXISTS idx_transcripts_meeting_id"
+        })
+        .execute(&pool)
+        .await?;
+        // A and B tie, but their turns arrive in reverse meeting order. Unrelated
+        // rows give ANALYZE a reason to choose a meeting-first join.
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id, title, created_at, updated_at) VALUES
+                ('a', 'A', '2026-09-02', '2026-09-02'),
+                ('b', 'B', '2026-09-02', '2026-09-02'),
+                ('old', 'Old', '2026-09-01', '2026-09-03'),
+                ('new', 'New', '2026-09-03', '2026-09-01');
+             INSERT INTO transcripts(id, meeting_id, transcript, timestamp, audio_start_time, speaker) VALUES
+                ('z', 'b', 'needle B first', '12:00', 9, 'Pat'),
+                ('a', 'a', 'needle A first', '12:00', 9, 'Pat'),
+                ('y', 'b', 'needle B second', '12:00', NULL, 'Pat'),
+                ('b', 'a', 'needle A second', '12:00', NULL, 'Pat'),
+                ('c', 'new', 'needle new', '12:00', 15, 'Pat'),
+                ('d', 'old', 'needle old', '12:00', NULL, 'Pat'),
+                ('e', 'b', 'later alias', '12:00', 9, 'P. Lee'),
+                ('f', 'a', 'earlier clock', '11:59', 9, 'Pat'),
+                ('g', 'a', 'not mapped here', '10:00', 1, 'P. Lee');
+             UPDATE transcripts SET duration = 1.5 WHERE audio_start_time IS NOT NULL;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+             INSERT INTO transcripts(id, meeting_id, transcript, timestamp, audio_start_time, speaker)
+                SELECT m.id || i, m.id, 'unrelated', '12:00', 9, 'Other' FROM meetings m, n;
+             INSERT INTO people(id, display_name, normalized_name, created_at, updated_at)
+                VALUES ('p', 'Pat', 'pat', '2026-09-02', '2026-09-02');
+             INSERT INTO person_speakers(person_id, meeting_id, speaker_label)
+                VALUES ('p', 'b', 'P. Lee'), ('p', 'b', 'Pat'), ('p', 'a', 'Pat');",
+        )
+        .execute(&pool)
+        .await?;
+        if analyze {
+            sqlx::query("ANALYZE").execute(&pool).await?;
+        }
+        Ok(pool)
+    }
+
+    #[tokio::test]
+    async fn search_ties_keep_first_snippet_per_meeting_in_update_order() -> sqlx::Result<()> {
+        for (indexed, analyze) in SEARCH_LAYOUTS {
+            let pool = search_pool(indexed, analyze).await?;
+            let hits = TranscriptsRepository::search_transcripts(&pool, "needle").await?;
+            let snippets: Vec<_> = hits
+                .iter()
+                .map(|h| (h.id.as_str(), h.match_context.as_str()))
+                .collect();
+            assert_eq!(
+                snippets,
+                [
+                    ("old", "needle old"),
+                    ("b", "needle B first"),
+                    ("a", "needle A first"),
+                    ("new", "needle new"),
+                ],
+                "indexed={indexed}, analyze={analyze}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_ties_keep_global_candidates_before_ranking() -> sqlx::Result<()> {
+        for (indexed, analyze) in SEARCH_LAYOUTS {
+            let pool = search_pool(indexed, analyze).await?;
+            // The SQL limit cuts through NULL starts at 2 and equal timed
+            // starts at 4. Final ranking still compares the result IDs.
+            for (limit, expected) in [(2, vec!["c", "y"]), (4, vec!["b", "c", "y", "z"])] {
+                let hits = PeopleRepository::global_search(&pool, "needle", Some(limit)).await?;
+                let ids: Vec<_> = hits.iter().map(|h| h.id.as_str()).collect();
+                assert_eq!(ids, expected, "indexed={indexed}, analyze={analyze}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_ties_keep_person_excerpts_and_context_scoped() -> sqlx::Result<()> {
+        for (indexed, analyze) in SEARCH_LAYOUTS {
+            let pool = search_pool(indexed, analyze).await?;
+            // Pat is linked only in A and B, and the second alias only in B.
+            let profile = PeopleRepository::get_profile(&pool, "p").await?;
+            let (_, meetings) = PeopleRepository::load_person_context(&pool, "p").await?;
+            assert_eq!(profile.meetings.len(), 2);
+            assert_eq!(meetings.len(), 2);
+            for meeting in meetings {
+                let excerpt = profile
+                    .meetings
+                    .iter()
+                    .find(|m| m.meeting_id == meeting.meeting_id)
+                    .unwrap()
+                    .excerpt
+                    .as_deref();
+                let texts: Vec<_> = meeting.messages.iter().map(|m| m.text.as_str()).collect();
+                let expected = match meeting.meeting_id.as_str() {
+                    "a" => ["earlier clock", "needle A first", "needle A second"],
+                    "b" => ["needle B first", "later alias", "needle B second"],
+                    _ => panic!("unmapped meeting in person context"),
+                };
+                assert_eq!(texts, expected, "indexed={indexed}, analyze={analyze}");
+                assert_eq!(
+                    excerpt,
+                    Some(expected[0]),
+                    "indexed={indexed}, analyze={analyze}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_source_upgrade_preserves_old_rows_without_guessing_a_track() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut prior = sqlx::migrate!("./migrations");
+        prior.migrations.to_mut().retain(|m| m.version < 20261219172900);
+        prior.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO meetings (id,title,created_at,updated_at)
+                VALUES ('m','Sample','2026-01-01T12:00:00Z','2026-01-01T12:00:01Z');
+             INSERT INTO transcripts
+                (id,meeting_id,transcript,timestamp,speaker,audio_start_time,audio_end_time,duration,summary)
+             VALUES
+                ('z','m',' First. 世界 ','a','You',1.125,2.0,0.875,'keep'),
+                ('a','m','First.','b','Guest',1.125,2.0,0.875,NULL),
+                ('b','m','Third.','c','Speaker 0',2.0,3.0,1.0,NULL),
+                ('c','m','Fourth.','d','You + Alice',3.0,4.0,1.0,NULL),
+                ('d','m','Unknown','e',NULL,NULL,NULL,NULL,NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let snapshot = "SELECT json_array(rowid,id,meeting_id,transcript,timestamp,speaker,
+                        audio_start_time,audio_end_time,duration,summary) FROM transcripts ORDER BY rowid";
+        let before: Vec<String> = sqlx::query_scalar(snapshot).fetch_all(&pool).await.unwrap();
+        let all = sqlx::migrate!("./migrations");
+        all.run(&pool).await.unwrap();
+        all.run(&pool).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, String>(snapshot).fetch_all(&pool).await.unwrap(), before);
+        let rows = speaker_turns(&mut *pool.acquire().await.unwrap(), "m").await.unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|row| row.capture_source.is_none() && !row.speaker_edited));
+        for invalid in ["capture_source = 'You'", "capture_source = 'mixed'", "speaker_edited = 2"] {
+            assert!(sqlx::query(&format!("UPDATE transcripts SET {invalid}"))
+                .execute(&pool).await.is_err());
+        }
+        assert_eq!(sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+            .fetch_one(&pool).await.unwrap(), "ok");
+    }
 
     #[tokio::test]
     async fn save_links_live_named_speaker_for_enrollment() {
         let pool = SqlitePool::connect(":memory:").await.unwrap();
         sqlx::raw_sql(
             "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT, folder_path TEXT, title_is_manual INTEGER); \
-             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, transcript TEXT, timestamp TEXT, audio_start_time REAL, audio_end_time REAL, duration REAL, speaker TEXT); \
+             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, transcript TEXT, timestamp TEXT, audio_start_time REAL, audio_end_time REAL, duration REAL, speaker TEXT, capture_source TEXT, speaker_edited INTEGER); \
              CREATE TABLE people (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, normalized_name TEXT NOT NULL UNIQUE, notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); \
              CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker_label TEXT NOT NULL, UNIQUE(meeting_id, speaker_label));"
         ).execute(&pool).await.unwrap();
@@ -340,6 +613,8 @@ mod tests {
             id: "unused".into(), text: "Hello".into(), timestamp: "2026-09-27T00:00:00Z".into(),
             audio_start_time: Some(0.0), audio_end_time: Some(2.0), duration: Some(2.0),
             speaker: Some(speaker.into()),
+            capture_source: Some(CaptureSource::System), speaker_edited: true,
+            matched_person_id: None,
         };
         let meeting = TranscriptsRepository::save_transcript(&pool, "Test", &[make_turn("Alice"), make_turn("Speaker 2")], None, None, None)
             .await.unwrap();
@@ -398,6 +673,8 @@ mod tests {
         let turn = TranscriptSegment {
             id: "unused".into(), text: "Retain me".into(), timestamp: "2026-09-27T00:00:00Z".into(),
             audio_start_time: None, audio_end_time: None, duration: None, speaker: None,
+            capture_source: None, speaker_edited: false,
+            matched_person_id: None,
         };
         let notes = InitialMeetingNotes { markdown: Some("Live draft".into()), json: None };
         let saved = TranscriptsRepository::save_transcript(&pool, "Test", &[turn], None, None, Some(notes))

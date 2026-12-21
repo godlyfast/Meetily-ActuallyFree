@@ -17,12 +17,6 @@ export interface OllamaModel {
   modified: string;
 }
 
-export interface StorageLocations {
-  database: string;
-  models: string;
-  recordings: string;
-}
-
 export interface NotificationSettings {
   recording_notifications: boolean;
   time_based_reminders: boolean;
@@ -89,7 +83,7 @@ interface ConfigContextType extends ReturnType<typeof useLiveDeviceSwitch> {
 
   // Preference settings (lazy loaded)
   notificationSettings: NotificationSettings | null;
-  storageLocations: StorageLocations | null;
+  recordingsLocation: string | null;
   isLoadingPreferences: boolean;
   loadPreferences: () => Promise<void>;
   updateNotificationSettings: (settings: NotificationSettings) => Promise<void>;
@@ -99,7 +93,7 @@ interface ConfigContextType extends ReturnType<typeof useLiveDeviceSwitch> {
 const ConfigContext = createContext<ConfigContextType | undefined>(undefined);
 
 
-export function ConfigProvider({ children }: { children: ReactNode }) {
+export function ConfigProvider({ children, savedDevices }: { children: ReactNode; savedDevices: SelectedDevices | null }) {
   // Model configuration state
   const [modelConfig, setModelConfig] = useState<ModelConfig>({
     provider: 'ollama',
@@ -133,13 +127,15 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [error, setError] = useState<string>('');
 
-  // Only an absent lane may be hydrated. A deliberate default is null, even
+  // Use the same snapshot that unlocks Start in the shell, on that render.
+  // A newer picker or live switch wins per lane, including an explicit null
   // while its preference write is pending or if that write fails.
   const [devices, setDevices] = useState<Partial<SelectedDevices>>({});
   const selectedDevices = useMemo<SelectedDevices>(() => ({
-    micDevice: devices.micDevice ?? null,
-    systemDevice: devices.systemDevice ?? null,
-  }), [devices]);
+    micDevice: savedDevices?.micDevice ?? null,
+    systemDevice: savedDevices?.systemDevice ?? null,
+    ...devices,
+  }), [devices, savedDevices]);
 
   const [selectedLanguage, setSelectedLanguage] = useState(() =>
     typeof window === 'undefined' ? 'auto' : localStorage.getItem('primaryLanguage') || 'auto'
@@ -177,9 +173,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
 
   // Preference settings state (lazy loaded)
   const [notificationSettings, setNotificationSettings] = useState<NotificationSettings | null>(null);
-  const [storageLocations, setStorageLocations] = useState<StorageLocations | null>(null);
+  const [recordingsLocation, setRecordingsLocation] = useState<string | null>(null);
   const [isLoadingPreferences, setIsLoadingPreferences] = useState(false);
-  const preferencesLoadedRef = useRef(false);
+  const loaded = useRef({ notifications: false, recordings: false });
   const isLoadingRef = useRef(false);
 
   // Load Ollama models (uses saved endpoint, re-runs when endpoint changes after config load)
@@ -207,7 +203,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       try {
         const config = await configService.getTranscriptConfig();
         if (config && !disposed && request === revision) {
-          console.log('[ConfigContext] Loaded saved transcript config:', config);
           setTranscriptModelConfig({
             provider: config.provider || 'parakeet',
             model: config.model || 'parakeet-tdt-0.6b-v3-int8',
@@ -277,10 +272,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
               const customConfig = await configService.getCustomOpenAIConfig();
               if (customConfig) {
                 // Merge custom config fields into modelConfig
-                console.log('[ConfigContext] Loading custom OpenAI config:', {
-                  endpoint: customConfig.endpoint,
-                  model: customConfig.model,
-                });
                 const resolvedModel = customConfig.model || data.model || '';
                 setModelConfig(prev => ({
                   ...prev,
@@ -351,7 +342,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
           openai: keys[2],
           openrouter: keys[3],
         });
-        console.log('[ConfigContext] Loaded provider API keys');
       } catch (error) {
         console.error('[ConfigContext] Failed to load provider API keys:', error);
       }
@@ -365,7 +355,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     const setupListener = async () => {
       const { listen } = await import('@tauri-apps/api/event');
       const unlisten = await listen<ModelConfig>('model-config-updated', (event) => {
-        console.log('[ConfigContext] Received model-config-updated event:', event.payload);
         setModelConfig(event.payload);
 
         // Update provider-specific key when config changes
@@ -384,30 +373,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Load device preferences on mount
-  useEffect(() => {
-    const loadDevicePreferences = async () => {
-      try {
-        const prefs = await configService.getRecordingPreferences();
-        if (prefs && (prefs.preferred_mic_device || prefs.preferred_system_device)) {
-          // A recovered live switch can commit while this mount read is in
-          // flight. Hydrate the other lane without undoing that choice.
-          setDevices(current => ({
-            micDevice: prefs.preferred_mic_device,
-            systemDevice: prefs.preferred_system_device,
-            ...current,
-          }));
-          console.log('Loaded device preferences:', prefs);
-        }
-      } catch (error) {
-        console.log('No device preferences found or failed to load:', error);
-      }
-    };
-    loadDevicePreferences();
-  }, []);
-
-  // Calculate model options based on available models
-  const modelOptions: Record<ModelConfig['provider'], string[]> = {
+  // Keep model options stable across recording state changes.
+  const modelOptions = useMemo<Record<ModelConfig['provider'], string[]>>(() => ({
     ollama: models.map(model => model.name),
     claude: ['claude-3-5-sonnet-latest'],
     'claude-cli': ['sonnet', 'opus', 'haiku', 'default'],
@@ -416,7 +383,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     openai: ['gpt-4', 'gpt-4-turbo', 'gpt-3.5-turbo'],
     'builtin-ai': [],
     'custom-openai': [],
-  };
+  }), [models]);
 
   // Toggle confidence indicator with localStorage persistence
   const toggleConfidenceIndicator = useCallback((checked: boolean) => {
@@ -440,58 +407,45 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     setProviderApiKeys(prev => ({ ...prev, [provider]: apiKey }));
   }, []);
 
-  // Lazy load preference settings (only loads if not already cached)
+  const updateRecordingsLocation = useCallback((path: string) => {
+    loaded.current.recordings = true;
+    setRecordingsLocation(path);
+  }, []);
+
+  // Only read what General displays. The two sections can load independently;
+  // retrying one should never replace a change made in the other.
   const loadPreferences = useCallback(async () => {
-    // If already loaded, don't reload
-    if (preferencesLoadedRef.current) {
-      return;
-    }
-
-    // If currently loading, don't start another load
-    if (isLoadingRef.current) {
-      return;
-    }
-
+    if (isLoadingRef.current || (loaded.current.notifications && loaded.current.recordings)) return;
     isLoadingRef.current = true;
     setIsLoadingPreferences(true);
-    try {
-      // Load notification settings from backend
-      let settings: NotificationSettings | null = null;
+    const readNotifications = async () => {
+      if (loaded.current.notifications) return;
       try {
-        settings = await invoke<NotificationSettings>('get_notification_settings');
+        const settings = await invoke<NotificationSettings>('get_notification_settings');
+        loaded.current.notifications = !!settings;
         setNotificationSettings(settings);
-      } catch (notifError) {
-        console.error('[ConfigContext] Failed to load notification settings:', notifError);
-        // Use default values if notification settings fail to load
-        setNotificationSettings(null);
+      } catch (error) {
+        console.error('[ConfigContext] Failed to load notification settings:', error);
       }
-
-      // Load storage locations
-      const [dbDir, modelsDir, defaultRecordingsDir, recordingPreferences] = await Promise.all([
-        invoke<string>('get_database_directory'),
-        invoke<string>('whisper_get_models_directory'),
-        invoke<string>('get_default_recordings_folder_path'),
-        invoke<{ save_folder: string }>('get_recording_preferences').catch((error) => {
-          console.error('[ConfigContext] Failed to load recording preferences:', error);
-          return null;
-        }),
-      ]);
-
-      setStorageLocations({
-        database: dbDir,
-        models: modelsDir,
-        recordings: recordingPreferences?.save_folder.trim() || defaultRecordingsDir,
-      });
-
-      // Mark as loaded
-      preferencesLoadedRef.current = true;
-    } catch (error) {
-      console.error('[ConfigContext] Failed to load preferences:', error);
+    };
+    const readFolder = async () => {
+      if (loaded.current.recordings) return;
+      try {
+        const prefs = await invoke<{ save_folder: string }>('get_recording_preferences');
+        const folder = prefs.save_folder.trim() || await invoke<string>('get_default_recordings_folder_path');
+        // A folder chosen in Recording while this read was pending wins.
+        if (!loaded.current.recordings) updateRecordingsLocation(folder);
+      } catch (error) {
+        console.error('[ConfigContext] Failed to load recordings location:', error);
+      }
+    };
+    try {
+      await Promise.all([readNotifications(), readFolder()]);
     } finally {
       isLoadingRef.current = false;
       setIsLoadingPreferences(false);
     }
-  }, []);
+  }, [updateRecordingsLocation]);
 
   // Update notification settings
   const updateNotificationSettings = useCallback(async (settings: NotificationSettings) => {
@@ -502,12 +456,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       console.error('[ConfigContext] Failed to update notification settings:', error);
       throw error; // Re-throw so component can handle error
     }
-  }, []);
-
-  const updateRecordingsLocation = useCallback((path: string) => {
-    setStorageLocations((current) =>
-      current ? { ...current, recordings: path } : current,
-    );
   }, []);
 
   const handleSetSelectedLanguage = useCallback(async (lang: string) => {
@@ -541,7 +489,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     modelOptions,
     error,
     notificationSettings,
-    storageLocations,
+    recordingsLocation,
     isLoadingPreferences,
     loadPreferences,
     updateNotificationSettings,
@@ -568,7 +516,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     modelOptions,
     error,
     notificationSettings,
-    storageLocations,
+    recordingsLocation,
     isLoadingPreferences,
     loadPreferences,
     updateNotificationSettings,

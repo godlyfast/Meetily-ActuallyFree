@@ -38,7 +38,7 @@ type StartSource = 'home_page' | 'sidebar_auto' | 'sidebar_direct' | 'tray';
 export function useRecordingStart(
   showModal?: (name: 'modelSelector', message?: string) => void
 ): UseRecordingStartReturn {
-  const { clearTranscripts, setMeetingTitle } = useTranscripts();
+  const { setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive, meetings } = useSidebar();
   const { selectedDevices, ensureLanguageReady } = useConfig();
   const { setStatus, claimStart, cancelPreflight, isRecording: live } = useRecordingState();
@@ -64,7 +64,10 @@ export function useRecordingStart(
 
   // Cold auto-start can precede ConfigProvider hydration. Read the persisted
   // provider like the native start path, in parallel with the runtime check.
-  const prefetchSttModel = useCallback(async (isCurrent: () => boolean) => {
+  // Preflight checks availability only. Loading a singleton here could swap
+  // models under an in-flight batch. Native Start claims priority, waits for
+  // its checkpoint and loads the configured live model under the same lock.
+  const checkSttModel = useCallback(async (isCurrent: () => boolean) => {
     let transcriptModelConfig;
     try {
       [transcriptModelConfig] = await Promise.all([
@@ -82,25 +85,7 @@ export function useRecordingStart(
     try {
       if (preferParakeet) {
         await invoke('parakeet_init');
-        const hasModels = await invoke<boolean>('parakeet_has_available_models');
-        if (!hasModels) return false;
-        const alreadyLoaded = await invoke<boolean>('parakeet_is_model_loaded');
-        if (!alreadyLoaded) {
-          const models = await invoke<any[]>('parakeet_get_available_models');
-          const configured = transcriptModelConfig?.model;
-          const ready =
-            (configured && models.find((m: any) => m?.name === configured)) ||
-            models.find(
-              (m: any) =>
-                m?.status === 'Available' ||
-                (typeof m?.status === 'object' && m.status && 'Available' in m.status),
-            ) ||
-            models[0];
-          if (ready?.name && isCurrent()) {
-            await invoke('parakeet_load_model', { modelName: ready.name });
-          }
-        }
-        return true;
+        return await invoke<boolean>('parakeet_has_available_models');
       }
 
       // Whisper path (only if user explicitly chose localWhisper)
@@ -114,16 +99,9 @@ export function useRecordingStart(
       }
       if (!isCurrent()) return false;
       await invoke('whisper_init');
-      const hasModels = await invoke<boolean>('whisper_has_available_models');
-      if (!hasModels) return false;
-      const alreadyLoaded = await invoke<boolean>('whisper_is_model_loaded');
-      if (!alreadyLoaded && isCurrent()) {
-        const modelName = transcriptModelConfig?.model || 'large-v3';
-        await invoke('whisper_load_model', { modelName });
-      }
-      return true;
+      return await invoke<boolean>('whisper_has_available_models');
     } catch (error) {
-      console.error('Failed to prefetch STT model:', error);
+      console.error('Failed to check STT model:', error);
       return false;
     }
   }, [ensureLanguageReady]);
@@ -172,7 +150,7 @@ export function useRecordingStart(
     if (!attempt) return false;
     const source: StartSource = !request ? 'home_page' : 'tray' in request ? 'tray'
       : request.token ? 'sidebar_auto' : 'sidebar_direct';
-    const call = request && 'call' in request ? request.call : null;
+    const automation = request && 'call' in request ? request : null;
     const preparing = () => {
       if (!attempt.isCurrent()) return false;
       if (!request || launchIsCurrent(request)) return true;
@@ -184,7 +162,7 @@ export function useRecordingStart(
       setStatus(RecordingStatus.STARTING, 'Preparing transcription model…');
       await invoke('stop_audio_level_monitoring').catch(() => undefined);
       if (!preparing()) return false;
-      const ready = await prefetchSttModel(preparing);
+      const ready = await checkSttModel(preparing);
       if (!preparing()) return false;
       if (typeof ready === 'object') {
         setStatus(RecordingStatus.ERROR, ready.message);
@@ -207,11 +185,13 @@ export function useRecordingStart(
       // the user navigates away before the command returns.
       attempt.onStarted = () => {
         beginLiveSession(title, startedAt);
-        clearTranscripts();
+        // TranscriptProvider clears the previous take when its native ID
+        // changes. The command reply may arrive after the first words.
         setIsMeetingActive(true);
         markRecordingStarted(startedAt);
         Analytics.trackButtonClick('start_recording', source);
-        if (call) {
+        if (automation && !automation.signal.aborted) {
+          const { call } = automation;
           beginAutomatedRecording(call);
           toast(`Recording your ${call.app} call`, {
             description: 'Meeting automation started it, and stops and saves it when the call ends.',
@@ -219,8 +199,15 @@ export function useRecordingStart(
             action: { label: "Don't stop it", onClick: () => endAutomatedRecording() },
           });
         } else {
-          // An interrupted previous session may still have an active owner.
+          // After native dispatch we can no longer withdraw Start. A late
+          // success must not re-arm automatic Stop after the user opted out.
           endAutomatedRecording();
+          if (automation) {
+            toast('Recording started after meeting automation was cancelled', {
+              description: 'Use Stop to finish this recording manually.',
+              duration: Infinity,
+            });
+          }
         }
         void showRecordingNotification();
       };
@@ -252,14 +239,13 @@ export function useRecordingStart(
   }, [
     claimStart,
     cancelPreflight,
-    prefetchSttModel,
+    checkSttModel,
     reportModelNotReady,
     meetings,
     setMeetingTitle,
     setStatus,
     selectedDevices,
     idleMutes,
-    clearTranscripts,
     setIsMeetingActive,
     markRecordingStarted,
   ]);

@@ -49,11 +49,12 @@ import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
-import { THEMES, useAppTheme } from '@/lib/app-theme';
+import { THEME_OPTIONS, useThemePreference } from '@/lib/app-theme';
 import { formatShortDate, parseDate } from '@/lib/dates';
 import { stamp } from '@/lib/live-context';
 import { displayTitle } from '@/lib/meeting-titles';
 import { launchRecording, requestRecordingStop } from '@/lib/recording-launch';
+import { useI18n } from '@/i18n';
 import type { GlobalSearchResult } from '@/types';
 
 type ResultKind = GlobalSearchResult['kind'] | 'group' | 'action';
@@ -95,13 +96,14 @@ function meetingLink(meetingId: string, options: { transcriptId?: string; time?:
 }
 
 export default function GlobalSearchDialog() {
+  const { t } = useI18n();
   const router = useRouter();
   const pathname = usePathname();
   const { isRecording, isPaused } = useRecordingState();
   const { openImportDialog } = useImportDialog();
   const { groups } = useWorkspace();
   const { meetings } = useSidebar();
-  const [theme, setTheme] = useAppTheme();
+  const [theme, setTheme] = useThemePreference();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
@@ -216,15 +218,15 @@ export default function GlobalSearchDialog() {
 
   const themeCommands = useMemo<Command[]>(
     () =>
-      THEMES.map((option) => ({
+      THEME_OPTIONS.map((option) => ({
         id: `theme-${option.id}`,
-        label: `Theme: ${option.label}`,
-        keywords: `appearance color dark light ${option.label}`,
+        label: t('shell.themeCommand', { theme: t(option.label) }),
+        keywords: `theme appearance color dark light ${option.id.replace('-', ' ')} ${t(option.description)}`,
         icon: option.id === theme ? <Check /> : <Palette />,
-        hint: option.id === theme ? 'Current' : undefined,
+        hint: option.id === theme ? t('shell.current') : undefined,
         run: () => setTheme(option.id),
       })),
-    [setTheme, theme],
+    [setTheme, t, theme],
   );
 
   // With a query, groups can also be recorded into directly.
@@ -245,7 +247,7 @@ export default function GlobalSearchDialog() {
   const shownDestinations = trimmed ? destinations.filter((command) => matches(command, trimmed)) : destinations;
   const shownThemes = trimmed ? themeCommands.filter((command) => matches(command, trimmed)) : [];
   const shownGroupCommands = trimmed && !isRecording ? groupCommands.filter((command) => matches(command, trimmed)).slice(0, 3) : [];
-  const recent = trimmed ? [] : meetings.slice(0, 5);
+  const recent = open && !trimmed ? meetings.slice(0, 5) : [];
 
   const select = (result: SearchResult) => {
     switch (result.kind) {
@@ -397,7 +399,7 @@ export default function GlobalSearchDialog() {
         )}
 
         {shownDestinations.length > 0 && <CommandGroup heading="Go to">{shownDestinations.map(commandItem)}</CommandGroup>}
-        {shownThemes.length > 0 && <CommandGroup heading="Theme">{shownThemes.map(commandItem)}</CommandGroup>}
+        {shownThemes.length > 0 && <CommandGroup heading={t('shell.themeHeading')}>{shownThemes.map(commandItem)}</CommandGroup>}
 
         {!trimmed && (
           <p className="flex items-center gap-2 px-3 pb-2 pt-3 text-[11px] text-af-text-4">

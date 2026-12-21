@@ -8,6 +8,8 @@ use serde::{Serialize, Deserialize};
 use std::path::PathBuf;
 
 use super::recording_state::AudioChunk;
+use super::capture_source::CaptureSource;
+use super::transcription::TranscriptUpdate;
 use super::audio_processing::create_meeting_folder;
 use super::incremental_saver::IncrementalAudioSaver;
 
@@ -22,11 +24,31 @@ pub struct TranscriptSegment {
     pub display_time: String,   // Formatted time for display like "[02:15]"
     pub confidence: f32,
     pub sequence_id: u64,
-    /// Live speaker label ("You" / "Guest" / "Speaker N"). Must ride along from
-    /// the transcript-update event into transcripts.json — the post-call UI and
-    /// offline diarize both depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    #[serde(default, deserialize_with = "CaptureSource::optional", skip_serializing_if = "Option::is_none")]
+    pub capture_source: Option<CaptureSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_person_id: Option<String>,
+}
+
+// Both recording start commands retain the same event for history and disk.
+impl From<TranscriptUpdate> for TranscriptSegment {
+    fn from(update: TranscriptUpdate) -> Self {
+        Self {
+            id: format!("seg_{}", update.sequence_id),
+            text: update.text,
+            audio_start_time: update.audio_start_time,
+            audio_end_time: update.audio_end_time,
+            duration: update.duration,
+            display_time: update.timestamp,
+            confidence: update.confidence,
+            sequence_id: update.sequence_id,
+            speaker: (!update.source.trim().is_empty()).then_some(update.source),
+            capture_source: update.capture_source,
+            matched_person_id: update.matched_person_id,
+        }
+    }
 }
 
 /// Meeting metadata structure
@@ -174,6 +196,8 @@ impl RecordingSaver {
             confidence: 1.0,
             sequence_id: 0,
             speaker: None,
+            capture_source: None,
+            matched_person_id: None,
         };
         self.add_transcript_segment(segment);
     }
@@ -252,6 +276,39 @@ impl RecordingSaver {
         Ok(sender)
     }
 
+    /// Only called for a failed Start, after the last pipeline sender is gone.
+    /// Remove the new, empty recording placeholder. Never remove a checkpoint
+    /// or an unexpected file; partial media must remain available for recovery.
+    pub(super) async fn abort_start(&mut self) {
+        if let Some(task) = self.accumulation_handle.take() {
+            if let Err(error) = task.await {
+                warn!("Failed to join recording saver after startup error: {error}");
+            }
+        }
+        self.mixed_saver = None;
+        self.mic_saver = None;
+        self.system_saver = None;
+        *self.is_saving.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let Some(folder) = self.meeting_folder.take() else { return };
+        let checkpoints = folder.join(".checkpoints");
+        for track in ["mic", "system", "audio"] {
+            let _ = std::fs::remove_dir(checkpoints.join(track));
+        }
+        let _ = std::fs::remove_dir(&checkpoints);
+        if let Some(mut metadata) = self.metadata.take() {
+            if checkpoints.exists() {
+                metadata.status = "error".into();
+                let _ = self.write_metadata(&folder, &metadata);
+                return;
+            }
+            let _ = std::fs::remove_file(folder.join("metadata.json"));
+        }
+        let _ = std::fs::remove_file(folder.join(".metadata.json.tmp"));
+        if let Err(error) = std::fs::remove_dir(&folder) {
+            warn!("Could not remove the failed recording placeholder: {error}");
+        }
+    }
+
     /// Initialize meeting folder structure and metadata
     ///
     /// # Arguments
@@ -265,6 +322,8 @@ impl RecordingSaver {
 
         // Create meeting folder structure (with or without .checkpoints/ subdirectory)
         let meeting_folder = create_meeting_folder(&base_folder, meeting_name, create_checkpoints)?;
+        // Keep ownership even if a later track or metadata initialization fails.
+        self.meeting_folder = Some(meeting_folder.clone());
 
         // Three tracks: mixed playback + separate mic/system for offline diarization
         if create_checkpoints {
@@ -305,7 +364,6 @@ impl RecordingSaver {
         // Write initial metadata.json
         self.write_metadata(&meeting_folder, &metadata)?;
 
-        self.meeting_folder = Some(meeting_folder);
         self.metadata = Some(metadata);
 
         Ok(())
@@ -328,7 +386,7 @@ impl RecordingSaver {
         use std::io::Write;
 
         // Clone segments to avoid holding lock during I/O
-        let segments_clone = if let Ok(segments) = self.transcript_segments.lock() {
+        let mut segments_clone = if let Ok(segments) = self.transcript_segments.lock() {
             segments.clone()
         } else {
             error!("Failed to lock transcript segments for writing");
@@ -338,6 +396,12 @@ impl RecordingSaver {
         info!("Writing {} transcript segments to JSON", segments_clone.len());
 
         let transcript_path = folder.join("transcripts.json");
+
+        // Only live history and recovery need the acoustic match to verify
+        // the link at save. Keep local contact IDs out of the shared file.
+        for segment in &mut segments_clone {
+            segment.matched_person_id = None;
+        }
 
         // Create JSON structure
         let json = serde_json::json!({
@@ -446,9 +510,9 @@ impl RecordingSaver {
         if let Err(e) = app.emit("recording-saved", &save_event) {
             warn!("Failed to emit recording-saved event: {}", e);
         }
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            segments.clear();
-        }
+        // Release this saver's reference without clearing the shared history
+        // that the main window can still need for the final SQLite save.
+        self.transcript_segments = Default::default();
         Ok(Some(final_audio_path.to_string_lossy().to_string()))
     }
 
@@ -574,6 +638,8 @@ mod tests {
             confidence: 0.9,
             sequence_id: 1,
             speaker: Some("You".to_string()),
+            capture_source: Some(CaptureSource::Mic),
+            matched_person_id: None,
         }
     }
 
@@ -588,6 +654,34 @@ mod tests {
         let segments = saver.get_transcript_segments();
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].text, "updated");
+    }
+
+    #[tokio::test]
+    async fn aborted_start_joins_saver_and_only_removes_empty_placeholders() {
+        let temp = tempfile::tempdir().unwrap();
+        for (audio, partial) in [(false, false), (true, false), (true, true)] {
+            let mut saver = RecordingSaver::new();
+            saver.set_recordings_folder(temp.path().to_owned());
+            saver.set_meeting_name(Some("Failed Start".into()));
+            let sender = saver.start_accumulation(audio).unwrap();
+            let folder = saver.get_meeting_folder().unwrap().clone();
+            let checkpoint = folder.join(".checkpoints/mic/mic_chunk_000.mp4");
+            if partial {
+                std::fs::write(&checkpoint, b"fixture").unwrap();
+            }
+            drop(sender);
+            saver.abort_start().await;
+            assert!(saver.accumulation_handle.is_none() && saver.get_meeting_folder().is_none());
+            if partial {
+                assert_eq!(std::fs::read(checkpoint).unwrap(), b"fixture");
+                let metadata: MeetingMetadata = serde_json::from_slice(
+                    &std::fs::read(folder.join("metadata.json")).unwrap()
+                ).unwrap();
+                assert_eq!(metadata.status, "error");
+            } else {
+                assert!(!folder.exists());
+            }
+        }
     }
 
     #[tokio::test]
@@ -625,6 +719,7 @@ mod tests {
             sequence_id: 2,
             id: "seg_2".into(),
             speaker: Some("Speaker 1".into()),
+            capture_source: Some(CaptureSource::System),
             audio_start_time: 2.75,
             audio_end_time: 3.75,
             ..segment("late")
@@ -740,11 +835,26 @@ mod tests {
         saver.set_meeting_name(Some("Text only".to_string()));
         drop(saver.start_accumulation(false).unwrap());
         let folder = saver.get_meeting_folder().unwrap().clone();
+        let mut remote = TranscriptSegment {
+            id: "seg_0".into(),
+            sequence_id: 0,
+            speaker: Some("Mae".into()),
+            capture_source: Some(CaptureSource::System),
+            matched_person_id: Some("local-contact".into()),
+            ..segment("early")
+        };
+        saver.add_transcript_segment(remote.clone());
+        let history = saver.get_transcript_segments();
+        assert_eq!(history[0].matched_person_id.as_deref(), Some("local-contact"));
+        remote.matched_person_id = None;
+        let incremental: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("transcripts.json")).unwrap()).unwrap();
+        assert_eq!(incremental["segments"][0], serde_json::json!(remote));
         RecordingSaver::upsert_transcript_segment(&saver.transcript_segments_handle(), segment("final"));
         assert!(saver.persist_stop(Some(2.0)).await.unwrap().is_none());
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(folder.join("transcripts.json")).unwrap()).unwrap();
-        assert_eq!(saved["segments"], serde_json::json!([segment("final")]));
+        assert_eq!(saved["segments"], serde_json::json!([remote, segment("final")]));
         assert!(!folder.join(".checkpoints").exists());
     }
 
