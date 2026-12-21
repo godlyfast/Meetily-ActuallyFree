@@ -15,13 +15,16 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { openGroupEditor } from '@/components/groups/GroupEditor';
+import { kindLabelKey } from '@/components/groups/GroupBits';
 import { upcomingGroupMeetings } from '@/lib/schedule';
-import { formatRelativeFuture, formatRelativePast, parseDate } from '@/lib/dates';
-import { kindLabel, type GroupSummary } from '@/lib/workspace-api';
+import { formatRelativeFuture, formatRelativePast, formatWeekdayShort, parseDate } from '@/lib/dates';
+import type { GroupSummary } from '@/lib/workspace-api';
 import { launchRecording } from '@/lib/recording-launch';
+import { useI18n } from '@/i18n';
 
 export function GroupsList() {
   const router = useRouter();
+  const { t } = useI18n();
   const { groups, groupsLoaded } = useWorkspace();
   const { meetings } = useSidebar();
 
@@ -44,14 +47,14 @@ export function GroupsList() {
 
   return (
     <div className="h-full overflow-y-auto bg-af-panel">
-      <div className="mx-auto w-full max-w-4xl px-8 pb-24 pt-10 animate-af-rise">
+      <div className="mx-auto w-full max-w-5xl px-5 pb-24 pt-5 pane-md:px-8 pane-md:pt-7">
         <PageHeader
-          title="Groups"
-          description="Keep a series of meetings together: a recurring meeting, a customer, a team or a project."
+          title={t('people.groupsTitle')}
+          description={t('people.groupsDescription')}
           actions={
             <Button size="sm" onClick={create}>
               <Plus />
-              New group
+              {t('people.newGroup')}
             </Button>
           }
         />
@@ -66,24 +69,24 @@ export function GroupsList() {
           ) : sorted.length === 0 ? (
             <EmptyState
               icon={<Layers />}
-              title="No groups yet"
-              description="Make one for a standup, a customer or a team, then file meetings into it from the meeting page, the sidebar or All meetings."
+              title={t('people.noGroupsYet')}
+              description={t('people.noGroupsDescription')}
               action={
                 <Button onClick={create}>
                   <Plus />
-                  New group
+                  {t('people.newGroup')}
                 </Button>
               }
             />
           ) : (
             <>
-              <div className="hidden grid-cols-[minmax(0,1fr)_8rem_8rem_2rem] gap-4 px-4 pb-2 text-xs text-af-text-4 sm:grid">
+              <div className="hidden grid-cols-[minmax(0,1fr)_8rem_8rem_2rem] gap-4 px-4 pb-2 text-xs text-af-text-3 pane-md:grid">
                 <span>Name</span>
                 <span>Last meeting</span>
                 <span>Next</span>
                 <span />
               </div>
-              <ul className="af-appear divide-y divide-af-border overflow-hidden rounded-xl border border-af-border">
+              <ul className="af-appear divide-y divide-af-border overflow-hidden rounded-xl border border-af-border bg-af-panel-2/50">
                 {sorted.map((group) => (
                   <GroupRow key={group.id} group={group} next={nextMeeting.get(group.id) ?? null} />
                 ))}
@@ -98,9 +101,16 @@ export function GroupsList() {
 
 function GroupRow({ group, next }: { group: GroupSummary; next: Date | null }) {
   const router = useRouter();
+  const { locale, t } = useI18n();
+  const now = new Date();
   const last = parseDate(group.lastMeetingAt);
   const open = () => router.push(`/groups?id=${encodeURIComponent(group.id)}`);
-  const details = [kindLabel(group.kind), `${group.meetingCount} meeting${group.meetingCount === 1 ? '' : 's'}`, group.description]
+  const kindKey = kindLabelKey(group.kind);
+  const details = [
+    kindKey ? t(kindKey) : null,
+    t(group.meetingCount === 1 ? 'people.meetingCountOne' : 'people.meetingCountMany', { count: group.meetingCount }),
+    group.description,
+  ]
     .filter(Boolean)
     .join(' · ');
 
@@ -109,15 +119,18 @@ function GroupRow({ group, next }: { group: GroupSummary; next: Date | null }) {
       role="link"
       tabIndex={0}
       onClick={open}
-      onKeyDown={(event) => event.key === 'Enter' && open()}
-      className="group/row grid cursor-pointer grid-cols-[minmax(0,1fr)_2rem] items-center gap-4 px-4 py-3 outline-none transition-colors hover:bg-af-hover/60 focus-visible:bg-af-hover/60 sm:grid-cols-[minmax(0,1fr)_8rem_8rem_2rem]"
+      onKeyDown={(event) => event.target === event.currentTarget && event.key === 'Enter' && open()}
+      className="group/row grid cursor-pointer grid-cols-[minmax(0,1fr)_2rem] items-center gap-4 px-4 py-3 transition-colors hover:bg-af-hover focus-visible:bg-af-hover focus-visible:outline-offset-[-2px] pane-md:grid-cols-[minmax(0,1fr)_8rem_8rem_2rem]"
     >
       <div className="min-w-0">
-        <p className="truncate text-sm font-medium text-af-text">{group.name}</p>
-        <p className="truncate text-xs text-af-text-3">{details}</p>
+        <p className="truncate text-sm font-medium text-af-text" title={group.name}>{group.name}</p>
+        <p className="truncate text-xs text-af-text-3" title={details}>{details}</p>
+        <p className="mt-1 text-xs text-af-text-3 pane-md:hidden">
+          {[last && `Last meeting ${formatRelativePast(last)}`, next && `Next ${formatRelativeFuture(next)}`].filter(Boolean).join(' · ')}
+        </p>
       </div>
-      <span className="hidden text-xs text-af-text-3 sm:block">{last ? formatRelativePast(last) : '—'}</span>
-      <span className="hidden text-xs text-af-text-3 sm:block">
+      <span className="hidden text-xs text-af-text-3 pane-md:block">{last ? formatRelativePast(last) : '—'}</span>
+      <span className="hidden text-xs text-af-text-3 pane-md:block">
         {next ? `${formatRelativeFuture(next)}, ${next.toLocaleDateString(undefined, { weekday: 'short' })}` : '—'}
       </span>
       <DropdownMenu>
@@ -126,7 +139,7 @@ function GroupRow({ group, next }: { group: GroupSummary; next: Date | null }) {
             type="button"
             onClick={(event) => event.stopPropagation()}
             aria-label={`Actions for ${group.name}`}
-            className="flex h-7 w-7 items-center justify-center rounded-md text-af-text-3 opacity-0 transition-[opacity,background-color] hover:bg-af-active hover:text-af-text focus-visible:opacity-100 group-hover/row:opacity-100 data-[state=open]:opacity-100"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-af-text-3 hover:bg-af-active hover:text-af-text data-[state=open]:bg-af-active"
           >
             <MoreHorizontal className="h-4 w-4" />
           </button>
@@ -134,11 +147,11 @@ function GroupRow({ group, next }: { group: GroupSummary; next: Date | null }) {
         <DropdownMenuContent align="end" className="w-48" onClick={(event) => event.stopPropagation()}>
           <DropdownMenuItem onSelect={() => launchRecording((href) => router.push(href), { group: { id: group.id, name: group.name } })}>
             <Mic />
-            Record a meeting
+            {t('people.recordMeeting')}
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => openGroupEditor({ groupId: group.id })}>
             <Pencil />
-            Edit group
+            {t('people.editGroup')}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>

@@ -5,8 +5,7 @@
  * actions, what's next); during a call it is the live session. The record
  * card floats at the bottom in both.
  */
-import { useState, useEffect, useRef } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { RecordingControls } from '@/components/RecordingControls';
@@ -32,11 +31,12 @@ export default function Home() {
 
   const { transcriptModelConfig, selectedDevices } = useConfig();
   const recordingState = useRecordingState();
-  const { isRecording, status, isStopping, isProcessing } = recordingState;
+  const { isRecording, status, isStopping, isProcessing, canRecoverTranscripts } = recordingState;
 
   const { hasMicrophone } = usePermissionCheck();
   const { refetchMeetings } = useSidebar();
   const { modals, messages, showModal, hideModal } = useModalState(transcriptModelConfig);
+  const openLanguageSettings = useCallback(() => showModal('languageSettings'), [showModal]);
   const { handleRecordingStart, idleMutes, toggleIdleMute } = useRecordingStart(showModal);
   const { handleRecordingStop, setIsStopping } = useRecordingStop();
 
@@ -56,19 +56,19 @@ export default function Home() {
 
   // A Start (including preflight) retires the old dialog and its pending navigation.
   useEffect(() => {
-    if (recordingState.canStart) void checkForRecoverableTranscripts();
+    if (canRecoverTranscripts) void checkForRecoverableTranscripts();
     else setShowRecoveryDialog(false);
     return () => clearTimeout(recoveryNavigation.current);
-  }, [checkForRecoverableTranscripts, recordingState.canStart]);
+  }, [checkForRecoverableTranscripts, canRecoverTranscripts]);
 
   // Offer recovery once per session.
   useEffect(() => {
-    if (!recordingState.canStart || recoverableMeetings.length === 0) return;
+    if (!canRecoverTranscripts || recoverableMeetings.length === 0) return;
     if (!sessionStorage.getItem('recovery_dialog_shown')) {
       setShowRecoveryDialog(true);
       sessionStorage.setItem('recovery_dialog_shown', 'true');
     }
-  }, [recoverableMeetings, recordingState.canStart]);
+  }, [recoverableMeetings, canRecoverTranscripts]);
 
   const handleRecovery = async (meetingId: string) => {
     try {
@@ -115,7 +115,7 @@ export default function Home() {
     <div className="flex h-full flex-col bg-af-panel">
       <SettingsModals modals={modals} messages={messages} onClose={hideModal} />
 
-      {recordingState.canStart && recoverableMeetings.length > 0 && (
+      {canRecoverTranscripts && recoverableMeetings.length > 0 && (
         <TranscriptRecovery
           isOpen={showRecoveryDialog}
           onClose={handleDialogClose}
@@ -127,28 +127,19 @@ export default function Home() {
       )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <AnimatePresence mode="wait" initial={false}>
-          <motion.div
-            key={live ? 'live' : 'home'}
-            className="flex min-h-0 min-w-0 flex-1"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-          >
-            {live ? (
-              <LiveSession
-                isProcessingStop={isProcessingStop}
-                isStopping={isStopping || handingOff}
-                onLanguageSettings={() => showModal('languageSettings')}
-              />
-            ) : (
-              <div className="min-w-0 flex-1">
-                <HomeDashboard />
-              </div>
-            )}
-          </motion.div>
-        </AnimatePresence>
+        {live ? (
+          <LiveSession
+            isRecording={isRecording}
+            isPaused={recordingState.isPaused}
+            isProcessingStop={isProcessingStop}
+            isStopping={isStopping || handingOff}
+            onLanguageSettings={openLanguageSettings}
+          />
+        ) : (
+          <div className="min-w-0 flex-1">
+            <HomeDashboard />
+          </div>
+        )}
 
         {(hasMicrophone || isRecording) && !handingOff && (
           <RecordingCardSlot>

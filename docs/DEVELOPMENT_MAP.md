@@ -25,6 +25,8 @@ structured-data URLs and `site/sitemap.xml` together.
 | Diarization | Selected Pyannote/WeSpeaker or Nemotron engine | Assigns meeting-local speaker labels to audio/transcript turns. |
 | Capture provenance | Independent microphone/system tracks | Establishes the local `You` label; it is not inferred from speaker channel 0. |
 
+See [speaker attribution and capture provenance](SPEAKER_ATTRIBUTION.md) for
+the persisted fields, recovery lifetime, attribution rules, and queue handoff.
 Nemotron is diarization, not voice isolation. Its overlapping activity predictions
 do not produce separate audio tracks for each remote voice. Names, voiceprints,
 and a model's anonymous speaker channels are also different concepts.
@@ -40,6 +42,11 @@ worker and independent source pipeline. `api/api.rs` / `useMeetingAudio.ts` own
 Linux's bounded meeting-scoped blob playback. Physical qualification and
 publication are separate from the documented synthetic checks.
 
+For meeting prompts and opt-in automatic Start/Stop, see
+[Windows meeting detection](WINDOWS_MEETING_DETECTION.md). It covers #76,
+WASAPI session ownership, the WebView readiness handshake, process-only prompts
+on macOS/Linux, and the limits of inferring a call from audio activity.
+
 See the [November issues, PRs and upstream release review](OPEN_REPORTS_AND_UPSTREAM_2026_11.md)
 for the per-app scope check, capture resampler/queue timing fixes, local drift
 measurement tool, revised Parakeet sources, and hardware qualification limits.
@@ -53,6 +60,11 @@ Windows CPAL mic/system blocks and macOS CPAL mic blocks use bounded workers, wi
 capture timestamps, queued mute state, and stop/drain ordering owned by
 `audio/stream.rs`, `audio/pipeline.rs`, and `audio/recording_manager.rs`.
 CPAL capture age is converted to block-end recording seconds before processing.
+On Windows, each CPAL stream uses WASAPI intervals to bound the callback's
+active recording time. See [Windows track timing and issue #73](WINDOWS_TRACK_TIMING.md)
+for the 20-minute saved-track comparison, 1,209-second replay and
+[opt-in offline counterexamples](WINDOWS_TRACK_TIMING.md#opt-in-offline-counterexamples)
+showing why lag alone cannot distinguish callback delay, upstream loss and clock error.
 The shared mixer uses its full 400 ms missing-source allowance and drains input
 before enforcing further waiting; it no longer pops queued samples off the front.
 Per-instance local logs count inserted silence and discarded late samples.
@@ -115,15 +127,18 @@ and runs the full native library suite. See [MACOS_OCT22_STABILITY.md](MACOS_OCT
 production build. `globals.css` owns `--font-sans`, and `frontend/pnpm-lock.yaml`
 pins the bundled font package; this removes a network-dependent build step.
 
-Meeting details layout lives in `frontend/src/app/meeting-details/page-content.tsx`:
-the transcript/notes separator stores its width locally and supports pointer and
-keyboard resizing. Pane stacking now responds to the actual content width (which
-the sidebar can reduce), not just viewport width; this retains the minimum
-transcript and notes widths from issue #25. The existing wrapped toolbars and
-Export access remain in `components/meeting/MeetingHeader.tsx` and
-`MeetingDocument.tsx`. Narrow-content browser checks are still required.
+Meeting details layout lives in `frontend/src/app/meeting-details/page-content.tsx`.
+The transcript/notes separator stores the preferred document width locally.
+Pointer moves are coalesced to one preview per frame; keyboard resizing also
+commits a preference. Temporary constraints leave that preference intact. Below
+726px of usable pane width (340px transcript + 6px divider + 380px document),
+the panes stack. See `components/meeting/MeetingHeader.tsx` and `MeetingDocument.tsx`
+for the wrapping toolbars, and [desktop UI](#desktop-ui) for layout checks.
 For **Your notes** in a saved meeting, see [meeting notes](MEETING_NOTES.md)
 for edit ownership, write ordering, navigation, and retry behavior.
+For date formatting, list filtering, virtualized rows, live text and scroll
+behavior, and deep links into paginated transcripts, see
+[library and transcript rendering](TRANSCRIPT_RENDERING.md).
 
 ```text
 recording_commands.rs: start command
@@ -140,7 +155,7 @@ recording_commands.rs: start command
         -> microphone: You
         -> Pyannote selected: online embedding/centroid speaker matching
         -> Nemotron selected: query streaming timeline by turn start + duration
-        -> transcript-update event
+         -> transcript-update event with independent capture_source
            -> frontend TranscriptContext + live transcript view
               (VirtualizedTranscriptView merges same-speaker segments <2.5 s apart into one
               turn and shows its full text at once; the old typewriter hid merged text)
@@ -157,12 +172,13 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
 | `audio/recording_manager.rs` | Starts capture and the audio pipeline, coordinates source state and recording storage. |
 | `audio/pipeline.rs` | Alignment, independent source VAD, queueing completed turns, source/mixed track persistence, final audio drain. |
 | `audio/vad.rs` | Resampling and VAD clocks. `process_audio_observed` supplies continuous 16 kHz audio before speech segmentation. |
-| `audio/transcription/worker.rs` | ASR execution and the final speaker/source string carried by transcript updates. |
+| `audio/transcription/worker.rs` | ASR execution and the separate capture source, editable label and recording ID carried by transcript updates. |
 | `diarization/online.rs` | Selects the live engine at recording start; retains the existing Pyannote/WeSpeaker online clustering implementation. |
 | `diarization/live_nemotron.rs` | Dedicated streaming inference thread, bounded queue, timestamped history, overlap lookup, error notification, and input-close/stop distinction. |
 | `diarization/nemotron.rs` | Validates the pinned model and adapts the attributed Sortformer API to Meetily. Live configuration must not change offline defaults. |
 | `diarization/sortformer/` | Attributed model implementation, including speaker cache, feed/flush, streaming profiles, and ORT session construction. Preserve license/attribution. |
-| `audio/recording_saver.rs`, `audio/incremental_saver.rs` | Persistent transcript/source hints and recording tracks. A displayed rename alone does not update every save path. |
+| `audio/recording_saver.rs`, `audio/incremental_saver.rs` | Raw transcript snapshots and retained recording tracks. SQLite is authoritative for saved speaker edits. |
+| `audio/import.rs`, `audio/recording_preferences.rs` | [Import destination](IMPORT_RECORDINGS_FOLDER.md): saved folder lookup, source copy, and errors before transcription. |
 | `frontend/src/contexts/TranscriptContext.tsx` | Frontend transcript events, ordering/buffering, local recovery, and live state. |
 
 ### Time and identity invariants
@@ -196,7 +212,8 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
   audio retains `You`; remote model channels remain `Speaker N`.
 - Speaker channels are meeting-local. The live model/cache is recreated for each
   recording. Changing settings during a call affects the next live session.
-- One transcript turn currently gets one greatest-overlap label. Do not split
+- A speaker rerun scores only the matching track for each classified turn and
+  may render simultaneous system voices as a combined label. Do not split
   text or fabricate word timestamps to represent within-turn speaker changes.
 
 ### Worker and shutdown ownership
@@ -224,26 +241,49 @@ source labels rather than guessing a speaker or switching engines.
 Summary request timeouts, cancellation and restart recovery, generated-title
 ownership and completion refresh are documented in
 [SUMMARY_GENERATED_TITLES.md](SUMMARY_GENERATED_TITLES.md).
+For Settings → Summaries, the meeting picker, and native template selection
+before an automatic or manual run, see [SUMMARY_TEMPLATES.md](SUMMARY_TEMPLATES.md).
 
 `diarization/mod.rs` owns persisted engine settings and offline command dispatch.
 Nemotron is Auto-detect only; manual counts belong to Pyannote. Rerunning speaker
 identification must preserve transcript text, row identity, and timestamps.
+`diarization/attribution.rs` owns shared assignment and transaction logic;
+`audio/capture_source.rs` owns recording selection shared with retranscription.
 Read [PR34_NEMOTRON.md](PR34_NEMOTRON.md) before changing that contract.
 
-Frontend post-call sequencing lives in
-`frontend/src/components/MeetingDetails/PostCallProcessingWorker.tsx`, owned above
-navigation by `frontend/src/contexts/PostCallJobsContext.tsx`. The page's
-`PostCallProcessingDialog.tsx` registers/detaches only its view. Completion and
-transcript refresh target the matching mounted meeting; inactive meetings refresh
-on return. See [OCTOBER_PR_INTEGRATION.md](OCTOBER_PR_INTEGRATION.md) for cancellation
-ownership and lifecycle limits. Related
-speaker/retranscription dialogs. `useDiarizationEngine.ts` refreshes selected-engine
-state for dialogs, including native activation events and stale-response guards.
+The [retranscription queue](RETRANSCRIPTION_QUEUE.md) owns manual and post-call
+work in Rust. `audio/retranscription.rs` admits and publishes jobs;
+`audio/retranscription/queue.rs` owns scheduling and live priority. Frontend
+`PostCallJobsContext.tsx` observes native snapshots above navigation, the sidebar
+controls individual jobs, and `PostCallProcessingDialog.tsx` refreshes the
+matching meeting. `useDiarizationEngine.ts` refreshes the engine choice for
+speaker dialogs, including native activation events and stale-response guards.
 
 Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
 See [Whisper transcription language](WHISPER_LANGUAGE.md) for the shared Whisper
 preference, recording lock and startup synchronization.
+See [Interface language](I18N.md) for automatic device-language detection,
+English, Simplified Chinese, Japanese setup and live-switch tests. The
+display preference is independent of transcription and summary languages.
+
+### Switching a resident transcription model
+
+Import and retranscription use `audio/batch.rs` and `audio/common.rs`'s batch
+lease, but direct
+load commands also reach `whisper_engine/whisper_engine.rs` and
+`parakeet_engine/parakeet_engine.rs`. Each engine serializes load/unload
+independently. `load_model` snapshots the name before clearing the old model:
+holding a name read guard through the clear would deadlock its name write
+and block readiness behind the inference lock. A same-name hit requires
+a resident object. Clear and publication take the inference writer, then
+the name writer, before changing either field. A failed replacement leaves
+both empty; an unavailable catalog entry is rejected before clearing.
+
+Native test filter `model_switch_releases_` covers cancellation while waiting
+for inference, retry with a vanished temporary path, readiness, and stale-name
+retry in both engines. These tests seed names and hold inference guards; they
+do not initialize real models or qualify hardware or a reported freeze.
 
 ## 4. Optional download ownership and UI synchronization
 
@@ -303,6 +343,11 @@ preference, recording lock and startup synchronization.
   See [meeting export integrity](MEETING_EXPORT.md) for the combined-document
   read checks in `meeting-export.ts` and shared transcript and summary handling
   in `meeting-export-content.ts`.
+- [Automatic export (#72)](AUTOMATIC_EXPORT.md) is opt-in under Settings →
+  General. SQLite triggers enqueue committed meeting changes. `src-tauri/src/auto_export/`
+  owns folder approval, snapshots, retries and publication; `AutoExportWorker`
+  runs the shared document renderers in a Web Worker. Keep retranscription and
+  attribution updates on the managed database pool so they wake the exporter.
 - Vocabulary IPC names are now model-neutral (`api_get_vocabulary`,
   `api_save_global_vocabulary`, `api_save_meeting_vocabulary`). Existing vocabulary
   database tables remain. `parakeet_engine/model.rs` owns glossary token boosts and
@@ -319,10 +364,17 @@ included in Windows v0.2.23; published v0.2.20 installers do not contain them.
 `frontend/src/contexts/OptionalModelDownloadsContext.tsx` owns optional jobs above
 onboarding and Settings so normal navigation does not cancel them. This is not an
 OS background service. An app exit and a WebView reload are different lifetimes.
-The top-right `DownloadProgressToastProvider` consumes these same jobs alongside
-Parakeet/summary transfers, including verification and activation progress; it
-does not start downloads or duplicate optional completion notifications. See
-`tests/download-progress/background.test.tsx` for the panel/provider integration.
+`components/shared/DownloadProgressToast.tsx` consumes these jobs alongside
+Parakeet and built-in summary transfers. After the setup download step, active
+jobs share a title-strip disclosure (hover, click or keyboard; Escape closes).
+The provider de-duplicates transfer results and expires terminal state without
+clearing an active retry. Optional activation and its notifications stay in the
+context. `shared/ModelCard.tsx` renders the separate selection, transfer and
+deletion targets in Settings; the managers own their native commands. Discovery
+can return `{Downloading: {progress}}` while progress events carry a number.
+Reopening Settings reads native status; reaching 100% alone does not enable a
+model. See `tests/download-progress/` for activation, cancellation, late listener
+cleanup, focus continuity and progress semantics.
 
 For Nemotron, `download_diarization_models` in `diarization/mod.rs` performs the
 verified download **and persists engine activation in native code**. On success
@@ -373,6 +425,18 @@ verifier requires `notes` to be a string. This was caught during v0.2.18 draft
 preparation; the manifest/checksums were regenerated and reverified without
 changing the signed executable payloads.
 
+`frontend/src/components/UpdateDialog.tsx` is shared by `UpdateCheckProvider`
+and About. Radix portals the dialog to `body`, where it inherits the theme
+set on `html` by `lib/app-theme.ts`. Keep updater colors and focus overrides
+on the dialog itself. A Chrome check with mocked update events switched
+Midnight, Charcoal and Vanilla while open, covering available, preparing,
+17% downloaded, installing, error and keyboard focus. This checks rendered
+contrast, not the installed WebView or native update flow.
+
+After download, the signed Windows `universal-updater.exe` is the NSIS engine,
+not the separate setup bootstrapper. See [native update progress](WINDOWS_UPDATE_PROGRESS.md)
+for the passive dialog, progress ownership and isolated fixture checks.
+
 ## 6. Tests, qualification, and historical notes
 
 Crash diagnostics are mapped in [ARCHITECTURE.md](../ARCHITECTURE.md#crash-reports).
@@ -422,42 +486,220 @@ Live system-meter warnings are documented in
 See [PR39_INTEGRATION.md](PR39_INTEGRATION.md) for capture-readiness, setup
 gating, quiet-speech and meeting-scoped speaker-edit recovery corrections.
 
-### Home meeting library
+### Live transcription crash evidence
 
-`components/Sidebar/index.tsx` renders the text-only **Meetily · Actually Free**
-wordmark, with the original blue/soft-blue colors on one line. It opens About;
-the adjacent collapse control remains separate. The 16px wordmark was visually
-checked in browser preview at the default 256px rail width (no clipping or
-overlap), and the production frontend build/type validation passed.
-The rebuilt v0.2.18 Windows package passed payload/signature verification and was
-installed locally; the installed CUDA executable matched its packaged hash.
-Installed-WebView inspection confirmed the single-line text, 16px size, no image,
-and no overlap with Collapse. Startup, Nemotron availability, database integrity,
-all six meetings/68 transcript rows, model hashes and preference values were
-verified after upgrade. The app was reopened normally; this is not a publication.
+After an unexpected exit, reopen the app and choose **Save ZIP** in the
+crash dialog. Review `report.json` locally. **Send Report** saves the same ZIP
+and opens a public GitHub issue; attaching it manually uploads it. **Ignore**
+dismisses the report. If the prompt cannot open, the next native session
+stores the newest recovered report locally in `<data>/crash-reports/pending.json`.
+Another unclean exit can replace it. No ordinary log, dump or data directory is
+needed for this report.
 
-`frontend/src/app/home/page.tsx` renders the date-sorted meeting library and is
-the Tauri startup route (`/home`). The recording-ready screen remains `/`; the
-sidebar's New Recording action opens it. `SidebarProvider` owns the shared meeting
-list and refresh/error state. `api_get_meetings` in `api/api.rs` batches saved
-summaries and transcript labels, returning raw summary data, a plain-text preview,
-and distinct custom speaker names in first-spoken order alongside date/duration.
-Generated/source labels are excluded using `is_person_name`; these names are only
-meeting display snapshots, not inferred cross-meeting identities. Home and meeting
-details share the legacy/Markdown/BlockNote topic classifier in
-`frontend/src/lib/summary-buckets.ts`. Home groups full-width meeting cards by
-local date, connects each day's cards with a timeline, and filters title, named
-participants, summary, and topics with the search field. Cards show a short
-summary paragraph and at most three short Key Topics labels. Topic bullets with
-label/explanation markup display only the label; the full summary is retained.
-Missing summaries remain an explicit empty state. Cards link to the existing meeting detail route; Home
-refreshes its list on entry after a summary is saved. `StartupTranscriptRecovery`
-now mounts in the shared layout so IndexedDB recovery checks still run when Home
-opens first. Tray/notification start events from Home route to `/` with the
-auto-start flag for the recording hook. Topic extraction remains heuristic and
-depends on a recognizable Key Topics heading or legacy section. Verification
-covers frontend/native builds and the Windows installer payload; a local installer
-is not a published release.
+In schema 2, `diagnostics.liveTranscription` is optional. It describes the
+last serial live worker sampled, which may already have finished. Compare
+`phaseSinceMs`, `lastSuccessMs` and `lastErrorMs` to `diagnostics.elapsedMs`.
+Waiting for input can be normal. `transcribing` includes preparation and the
+engine call; success can include a silent skip, and `audio_too_short` can be
+expected. Errors are categories, not messages. The snapshot is best effort:
+fast transitions, queued events or failed writes can leave older or missing
+state. An incomplete phase is not a diagnosis. No native exit code is inferred
+from a stale marker. Startup-only, WebView and offline inference hangs can
+still fall outside this evidence.
+
+Run `cargo test -p meetily --lib -- diagnostics::tests crash_report::tests audio::transcription::worker::tests`
+with native prerequisites. Coverage includes bounded retention, worker
+replacement and cancellation, older journals, malformed categories and
+allowlist-only ZIP recovery.
+
+Local Windows qualification used an isolated offline Rust harness with the
+production worker, journal, rollover and ZIP writer, stubbed Tauri/DB/model
+dependencies and synthetic samples. A child completed 500 calls, hit a simulated
+engine error, entered another call that never returned and exited without
+cleanup. On `bf5fca09` the ZIP ended at completed recording start (4 ms).
+With the change it showed completed live engine init, success at 23 ms,
+`engine_failed` at 85 ms and `transcribing` since 321 ms at the 2,029 ms
+sample. No dropped or evicted events, no synthetic private strings in either
+ZIP, and no report after clean shutdown and a fresh launch. All 17 harness
+tests passed. The full native build hit MSBuild's path length limit in
+`whisper-rs-sys`; repeat in a short build path before release. This does not
+qualify real hardware, model inference, installed WebView or the reported exits.
+
+Follow-up: a Windows harness denied replacement of `session.json` after pending
+report creation, then exited the child without cleanup. Retrying now exports
+the identical diagnostics; a clean exit plus dismissal leaves no new report.
+`UpdateDialog` can prepare a restart during recording. A synthetic call to
+prepare and resume, followed by another live worker transition and abrupt
+exit, exported `speaker_lookup` on the new clock. Both retry and resume ZIPs
+lacked diagnostics before the fix. All 19 focused harness tests passed, using
+temporary paths and synthetic metadata, without installing an update. A hard
+exit while crash reporting is deliberately suspended remains undetected.
+
+### Transcript search and desktop UI
+
+`database/repositories/{person,transcript}.rs` use transcript `rowid` as the
+last tie-breaker before global search limits, per-meeting snippet selection,
+and mapped person excerpts and context. Existing time priorities, person
+links and final ranking still apply. Native `search_ties_` tests cover equal
+and missing times with and without a meeting index and `ANALYZE`. Row order
+applies to the saved turns; retranscription can replace them.
+
+Frontend paths here are relative to `frontend/src/`.
+
+- **Startup and navigation.** Both Tauri configs open `/` (`app/page.tsx`).
+  `HomeDashboard` shows upcoming or recent meetings and open action items.
+  The page runs `useTranscriptRecovery` when the separate recovery gate opens
+  and swaps in `recording/LiveSession` during capture. The shell uses the device
+  snapshot to gate Start and mounts automatic export after onboarding. New recording opens the ready screen;
+  notification starts go through `lib/recording-launch.ts`. Away from `/`,
+  `MainContent` reserves a row for `RecordingPill` above page actions.
+  `Sidebar/index.tsx` keeps the blue **Meetily · Actually Free** text button
+  (About) separate from Collapse. The prior 16px wordmark and installed Windows
+  checks were for v0.2.18; the current UI has browser-only qualification.
+- **Layout.** `useSidebarSize` in `Sidebar/SidebarProvider.tsx` publishes
+  `--af-sidebar-width` without updating meeting-list consumers on every drag.
+  `useCompactChrome.ts` reserves room for the record card. `MainContent` defines
+  the `workspace` container; `pane-md` and `pane-lg` in `tailwind.config.js`
+  refer to 44rem and 54rem of remaining space. The live panel docks when the
+  workspace can hold a 480px transcript and a 340px panel. Its compact overlay
+  makes the covered transcript inert and returns focus to the toggle on Escape.
+- **Appearance.** `lib/app-theme.ts` reads `meetily_theme` before paint.
+  General and command search share the English/Simplified Chinese option
+  labels through `useThemePreference`. `useAppTheme` gives BlockNote and
+  notifications the resolved palette. Midnight remains the default; Vanilla,
+  Charcoal, and Deep Night are explicit choices. Deep Night uses the cool
+  near-black surfaces from Windows v0.2.25 (`47a8494e`) with updated contrast.
+  System follows the OS (Vanilla in light mode, Midnight in dark) and passes
+  `null` to the native window theme. One storage listener per window syncs the
+  minibar and main window. `app/globals.css` owns both the live and preview
+  palette colors, focus, atomic theme changes and reduced motion. Use
+  `lib/motion.ts` for imperative scrolling.
+- **Compact recorder frame.** Native `minibar.rs` creates a transparent
+  680×72 logical-pixel window and sets a rounded Win32 region using the
+  physical client dimensions after stripping the window frame. It refits
+  with the size and scale from Windows DPI-change events. `app/minibar/page.tsx`
+  draws the entire recording or paused border 3 CSS pixels inside that clip
+  to leave room for CSS and Win32 edges rounding to different physical pixels.
+  Drag remains on the bar surface; recording commands, polling and native
+  window ownership are as described in [capture startup](CAPTURE_STARTUP.md).
+- **Compact recorder settings.** The gear replaces the visible audio lanes
+  inside the existing frame. Stop, Pause/Resume, Expand and the timer stay
+  available; hidden meters remain mounted. Escape closes settings and returns
+  focus to the gear. **Bar opacity** stores 70–100% in 5% steps (default 100%)
+  under `meetily_compact_bar_opacity` in the WebView's local storage.
+  `app/globals.css` applies it once to `.af-minibar-frame`, so the solid theme
+  fill, outline, status, controls and keyboard focus composite together over
+  the desktop. At lower opacity, the small Recording and Paused labels blend
+  toward the theme's main text color for contrast within the same layer. The
+  page remains transparent. The knob and controls do not start a window drag.
+  English and Simplified Chinese use the same controls and preference keys.
+  `minibar.rs` owns **Always on top**. New windows take the locally stored
+  flag before showing (default on). `compact_bar_pin` is scoped to the issuing
+  compact WebView and checks the lifecycle generation. It confirms the native
+  change before atomically replacing `compact_bar_pin` in the install-local
+  data directory. A failed save restores the previous flag; the frontend
+  rereads the actual value and shows the failure. Other recording operations
+  do not read these settings.
+- **Settings.** General keeps appearance and the local display name available
+  during native reads. `ConfigContext.loadPreferences()` caches notification
+  settings and `recordingsLocation` separately; a retry skips successful
+  reads and a late response cannot overwrite a new folder choice. Only
+  toggling Notifications writes the start/stop flags. `RecordingSettings`
+  offers Retry when it cannot read whether audio is saved. Folder and Save
+  audio changes go through `lib/recording-preferences.ts` to merge with the
+  current device and capture scope. Failed switches revert to the last
+  confirmed value. `hooks/useUserName.ts` publishes local name changes to
+  open views; the underlying microphone label remains `You`.
+- **Library.** `app/meetings/page.tsx` (`/meetings`) and the rail share
+  `SidebarProvider`'s `api_get_meetings` results. The newest fetch wins;
+  unchanged rows retain identity. Loading, retry and empty states are separate.
+  `useMeetingList` owns selection, range order and renaming per list;
+  `meetings/MeetingRowControls.tsx` restores focus after inline edits. Each
+  row mounts its Radix menu on first activation, keeps it for focus return,
+  and builds group choices only when the submenu opens.
+  Rows stay in the keyboard order. Explicit one- and two-line heights keep
+  `content-visibility: auto` from changing scroll length as rows reappear
+  after a resize. Initial load and clearing filters still mount all matching
+  rows, so very large histories can incur a main-thread pause.
+- **Transcripts and playback.** `VirtualizedTranscriptView` renders incoming
+  text immediately. Display turns can join consecutive same-speaker fragments
+  with gaps of 0–2.5s while retaining member IDs. Review mode keeps individual
+  lines. `useAutoScroll` observes content and viewport size. While following,
+  the bottom edge owns measurement adjustments, including the transition to
+  virtualization at ten turns. Pause holds position; scrolling more than 48px
+  from the bottom stops following until the reader returns. `useMeetingAudio`
+  publishes recording seconds through `PlaybackClock`; `AudioPlayerBar`
+  subscribes to the sample and the transcript subscribes to the active turn
+  index. The document and editors stay outside playback frame updates.
+
+**Checks.** Run the isolated Bun suite including `tests/hooks/{app-theme,
+meeting-list,live-scroll,playback-clock,live-device-switch}.test.tsx`,
+`tests/settings/preferences.test.tsx`, `tests/audio-levels/lifecycle.test.tsx`
+and `tests/meeting/transcript-turns.test.tsx`, then standalone TypeScript and Next
+build sequentially. Browser checks use a production export, synthetic meetings
+and mocked Tauri events. Check each palette at 1280×760 and 800×620, the
+700px minimum, keyboard focus (including first and subsequent menu opens),
+reduced motion, live following and paused scrolling, split resizing, playback
+and background downloads. At 716px with the rail open and 1076px with both
+panels open, check that meters and [audio advice](SYSTEM_AUDIO_LEVEL_ADVICE.md)
+remain visible in the narrow card. Stress checks
+include 265 paged transcript lines and 1,000 meetings. These checks do not
+exercise physical capture, model inference, native window decoration or
+installed WebView performance.
+
+For appearance and the compact frame, run `tests/hooks/{app-theme,minibar-state}.test.tsx`,
+`tests/settings/preferences.test.tsx` and `tests/i18n/{minibar,provider,messages}.test.*`
+as separate Bun processes. The production-export Chrome fixture checks the
+localized picker/search, persisted selection before paint, dark BlockNote,
+and a sibling context changing the compact palette while paused. It checks
+recording and paused states at 100%, 125%, 150% and 175% device scale, including
+contrast, keyboard focus, and drag IPC. The separate Windows WebView2 fixture
+loads the export with simulated recording state and uses the production HWND
+shape code. A synthetic 125% → 150% → 125% DPI message sequence verifies both
+the client and region resize. Desktop Window Manager captures show that
+occluding two physical pixels removes the baseline bottom border at 125%.
+The inset bottom border and all four rounded corners passed pixel checks
+while recording and paused at 100%, 125%, 150% and 175% WebView raster scale.
+The unoccluded baseline kept its bottom border on this setup. These fixtures do
+not install the app, move it between actual mixed-DPI monitors, or exercise
+capture or audio hardware.
+
+For the compact settings, the Bun minibar tests cover localized controls,
+remembered opacity, rejected storage, a pending pin and a failed save.
+Chrome checks focus return, pointer and keyboard slider input, drag IPC and
+mocked Stop/Pause.
+The isolated native fixture verifies that a normal window covers the unpinned
+bar, the pinned bar stays above it, and a recreated window uses the saved
+setting and rejects stale requests. It also exercises rollback after a
+failed preference replacement. The whole-bar opacity check compares matched
+production exports on bright, dark and striped synthetic desktops. At 70%
+and 125%/150% Chrome scale across the four palettes, sampled contrast was at
+least 4.76:1 for Recording/Paused text, 4.99:1 for the timer, 3.28:1 for the
+Stop square, and 3.37:1 for the Stop keyboard focus outline. These are
+composited pixel samples against the adjacent bar or button surface; contrast
+still varies with the desktop behind the bar. In 29 matched Deep Night
+WebView2/DWM pairs at 100%, 125%, 150% and 175% raster scale, every sampled
+bottom-outline column and all four rounded corners were present, including
+with two physical pixels of clipping at 125%.
+The native unit test covers the default, malformed values and replacement of
+the pin file. Linux window managers may interpret the stacking request as a
+hint; compositor behavior outside Windows is not qualified here.
+
+### Local meeting access over MCP
+
+See [LOCAL_MEETING_MCP.md](LOCAL_MEETING_MCP.md) for setup, field permissions,
+trust assumptions, protocol limits and qualification. Settings → Assistant
+access uses `MeetingAccessSettings.tsx` and the main-window commands in
+`frontend/src-tauri/src/mcp_access.rs`. `mcp_access_review` returns an
+opaque revision of the chosen fields and selected transcript identities;
+approval rechecks it. Only the desktop issues or revokes the time-limited
+permission. `frontend/src-tauri/src/main.rs` dispatches
+`--mcp-stdio` before desktop initialization; the `meetily-mcp` crate owns
+the read-only projections, per-request checks and stdio lifecycle. Keep
+the normal startup, migration, global summary search and model paths out
+of the client process. Tests: `cargo test -p meetily-mcp`, its opt-in
+`official_sdk_stdio` test, native `mcp_access::tests` and isolated
+`frontend/tests/settings/{meeting-access,sharing-copy}.test.tsx` groups.
 
 ### Speaker colors in transcripts
 

@@ -7,9 +7,16 @@ import { useOnboarding } from '@/contexts/OnboardingContext';
 import { usePlatform } from '@/hooks/usePlatform';
 import { MACOS_SYSTEM_AUDIO_VERIFIED_KEY } from '@/hooks/usePermissionCheck';
 import { OnboardingContainer } from '../OnboardingContainer';
+import { Button } from '@/components/ui/button';
 import { Check, Mic, Volume2, RefreshCw } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { deviceLabel, selectedDevice, toDeviceOptionValue, UNAVAILABLE_DEVICE_VALUE, type AudioDeviceOption } from '@/lib/audio-devices';
+import { useI18n, type MessageKey, type TranslateValues } from '@/i18n';
+
+type MeterMessage = {
+  key: Extract<MessageKey, `onboarding.${'status' | 'error'}${string}`>;
+  values?: TranslateValues;
+};
 
 type DevicePreference = 'preferred_mic_device' | 'preferred_system_device';
 type RecordingPreferences = Record<string, unknown> & Partial<Record<DevicePreference, string | null>>;
@@ -44,14 +51,17 @@ interface AudioLevelUpdate {
 export function AudioTestStep() {
   const { goPrevious, completeOnboarding } = useOnboarding();
   const platform = usePlatform();
+  const { t } = useI18n();
   const isMacOS = platform === 'macos';
   const isLinux = platform === 'linux';
   const [micRms, setMicRms] = useState(0);
   const [sysRms, setSysRms] = useState(0);
   const [micHeard, setMicHeard] = useState(false);
   const [sysHeard, setSysHeard] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState('Starting meters…');
+  // Render messages from keys. Capturing t in the monitor callbacks would
+  // restart device discovery and reset the user's selection on a language change.
+  const [error, setError] = useState<MeterMessage | string | null>(null);
+  const [status, setStatus] = useState<MeterMessage>({ key: 'onboarding.statusStartingMeters' });
   const [inputs, setInputs] = useState<AudioDeviceOption[]>([]);
   const [outputs, setOutputs] = useState<AudioDeviceOption[]>([]);
   const [micName, setMicName] = useState<string>('');
@@ -88,14 +98,14 @@ export function AudioTestStep() {
         setError(null);
         setMicRms(0);
         setSysRms(0);
-        setStatus('Opening devices…');
+        setStatus({ key: 'onboarding.statusOpeningDevices' });
 
         const deviceNames = (isMacOS ? [mic] : [mic, sys]).filter(
           (name) => name && name.trim().length > 0 && name !== UNAVAILABLE_DEVICE_VALUE,
         );
         if (deviceNames.length === 0 && !(isMacOS && sys)) {
-          setError('No microphone or speakers found. Check your system sound settings.');
-          setStatus('No devices');
+          setError({ key: 'onboarding.errorNoDevicesFound' });
+          setStatus({ key: 'onboarding.statusNoDevices' });
           return;
         }
 
@@ -111,7 +121,7 @@ export function AudioTestStep() {
           if (!active.current || run !== meterRun.current) return;
 
           if (isMacOS && sys) {
-            setStatus('Testing native system audio… Play a video now.');
+            setStatus({ key: 'onboarding.statusTestingNativeSystemAudio' });
             try {
               const detected = await invoke<boolean>('trigger_system_audio_permission_command');
               if (!active.current || run !== meterRun.current) return;
@@ -119,9 +129,7 @@ export function AudioTestStep() {
               setSysHeard(detected);
               setSysRms(detected ? 0.2 : 0);
               if (!detected) {
-                setError(
-                  'System audio was not detected. Play audio, grant Audio Capture permission if prompted, then click Retest audio.',
-                );
+                setError({ key: 'onboarding.errorSystemAudioNotDetected' });
               }
             } catch (systemError) {
               if (!active.current || run !== meterRun.current) return;
@@ -132,7 +140,7 @@ export function AudioTestStep() {
                   : systemError instanceof Error
                     ? systemError.message
                     : String(systemError);
-              setError(`Could not test native system audio: ${message}`);
+              setError({ key: 'onboarding.errorNativeAudioTestFailed', values: { message } });
             }
           }
           if (!active.current || run !== meterRun.current) return;
@@ -148,17 +156,17 @@ export function AudioTestStep() {
               return;
             }
           }
-          setStatus(
-            isMacOS
-              ? `Listening${mic ? ` · ${shortName(mic)}` : ''} · native system-audio probe complete`
-              : isLinux ? 'Listening…' : `Listening${mic ? ` · ${shortName(mic)}` : ''}`,
-          );
+          setStatus({
+            key: isMacOS ? 'onboarding.statusListeningProbeComplete' : 'onboarding.statusListening',
+            // Linux values are device ids, not names; the picker shows the name.
+            values: { device: mic && !isLinux ? ` · ${shortName(mic)}` : '' },
+          });
         } catch (e) {
           if (!active.current || run !== meterRun.current) return;
           monitoring.current = false;
           const msg = typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
-          setError(msg || 'Could not start level meters');
-          setStatus('Failed');
+          setError(msg || { key: 'onboarding.errorCouldNotStartLevelMeters' });
+          setStatus({ key: 'onboarding.statusFailed' });
         }
       });
       meterTransition.current = transition.catch(() => undefined);
@@ -177,7 +185,7 @@ export function AudioTestStep() {
   const loadDevicesAndStart = useCallback(async () => {
     const run = ++deviceLoad.current;
     setError(null);
-    setStatus('Finding devices…');
+    setStatus({ key: 'onboarding.statusFindingDevices' });
     try {
       const devices = await invoke<AudioDeviceOption[]>('get_audio_devices');
       const prefs = isLinux ? await invoke<RecordingPreferences>('get_recording_preferences') : {};
@@ -195,8 +203,8 @@ export function AudioTestStep() {
       setSysName(nextSys);
 
       if (!nextMic && !nextSys) {
-        setError('No audio devices detected. Plug in a microphone and check system privacy settings.');
-        setStatus('No devices');
+        setError({ key: 'onboarding.errorNoAudioDevicesDetected' });
+        setStatus({ key: 'onboarding.statusNoDevices' });
         return;
       }
 
@@ -204,8 +212,8 @@ export function AudioTestStep() {
     } catch (e) {
       if (!active.current || run !== deviceLoad.current) return;
       const msg = typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
-      setError(msg || 'Failed to list audio devices');
-      setStatus('Failed');
+      setError(msg || { key: 'onboarding.errorListAudioDevicesFailed' });
+      setStatus({ key: 'onboarding.statusFailed' });
     }
   }, [isLinux, startMeters]);
 
@@ -311,21 +319,21 @@ export function AudioTestStep() {
   const bar = (rms: number, ok: boolean) => (
     <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--af-panel-2)]">
       <div
-        className={`h-full rounded-full transition-all duration-75 ${
+        className={`h-full origin-left rounded-full transition-transform duration-75 ${
           ok ? 'bg-af-success' : 'bg-[var(--af-accent)]'
         }`}
-        style={{ width: `${Math.min(100, Math.round(Math.max(rms, 0) * 500))}%` }}
+        style={{ transform: `scaleX(${Math.min(1, Math.max(rms, 0) * 5)})` }}
       />
     </div>
   );
 
   return (
     <OnboardingContainer
-      title="Test your audio"
+      title={t('onboarding.audioTestTitle')}
       description={
         isMacOS
-          ? 'Pick your mic, play audio through the current default output, then use Retest audio to verify native Audio Capture.'
-          : 'Pick your mic and speakers, then speak / play something. Meters should move.'
+          ? t('onboarding.audioTestDescriptionMacos')
+          : t('onboarding.audioTestDescription')
       }
       step={5}
       totalSteps={5}
@@ -342,23 +350,23 @@ export function AudioTestStep() {
         <div className="rounded-xl border border-[var(--af-border)] bg-[var(--af-panel)] p-4 space-y-3">
           <div className="flex items-center justify-between text-sm font-medium text-[var(--af-text)]">
             <span className="inline-flex items-center gap-2">
-              <Mic size={16} className="text-af-accent" /> Microphone
+              <Mic size={16} className="text-af-accent" /> {t('onboarding.microphone')}
             </span>
             <span className={micHeard ? 'text-af-success text-xs' : 'text-[var(--af-text-3)] text-xs'}>
               {micHeard ? (
                 <span className="inline-flex items-center gap-1">
                   <Check className="h-3.5 w-3.5" />
-                  Heard you
+                  {t('onboarding.audioHeardYou')}
                 </span>
               ) : (
-                'Speak now…'
+                t('onboarding.audioSpeakNow')
               )}
             </span>
           </div>
           {inputs.length > 0 || micName === UNAVAILABLE_DEVICE_VALUE ? (
-            <DeviceSelect label="Microphone" value={micName} devices={inputs} linuxRole={isLinux ? 'Input' : undefined} onChange={(name) => void onMicChange(name)} />
+            <DeviceSelect label={t('onboarding.microphone')} value={micName} devices={inputs} linuxRole={isLinux ? 'Input' : undefined} onChange={(name) => void onMicChange(name)} />
           ) : (
-            <p className="text-xs text-[var(--af-text-3)]">No microphones found</p>
+            <p className="text-xs text-[var(--af-text-3)]">{t('onboarding.audioNoMicrophones')}</p>
           )}
           {bar(micRms, micHeard)}
         </div>
@@ -366,56 +374,60 @@ export function AudioTestStep() {
         <div className="rounded-xl border border-[var(--af-border)] bg-[var(--af-panel)] p-4 space-y-3">
           <div className="flex items-center justify-between text-sm font-medium text-[var(--af-text)]">
             <span className="inline-flex items-center gap-2">
-              <Volume2 size={16} className="text-af-accent" /> System audio
+              <Volume2 size={16} className="text-af-accent" /> {t('onboarding.audioSystemAudioLabel')}
             </span>
             <span className={sysHeard ? 'text-af-success text-xs' : 'text-[var(--af-text-3)] text-xs'}>
               {sysHeard ? (
                 <span className="inline-flex items-center gap-1">
                   <Check className="h-3.5 w-3.5" />
-                  Detected
+                  {t('onboarding.audioDetected')}
                 </span>
               ) : (
-                'Play a video…'
+                t('onboarding.audioPlayVideo')
               )}
             </span>
           </div>
           {isMacOS && outputs.length > 0 ? (
             <p className="text-xs text-[var(--af-text-3)]">
-              Current default output (change it in System Settings)
+              {t('onboarding.audioDefaultOutputHint')}
             </p>
           ) : outputs.length > 0 || sysName === UNAVAILABLE_DEVICE_VALUE ? (
-            <DeviceSelect label="System audio device" value={sysName} devices={outputs} linuxRole={isLinux ? 'Output' : undefined} onChange={(name) => void onSysChange(name)} />
+            <DeviceSelect label={t('onboarding.audioSystemAudioDevice')} value={sysName} devices={outputs} linuxRole={isLinux ? 'Output' : undefined} onChange={(name) => void onSysChange(name)} />
           ) : (
-            <p className="text-xs text-[var(--af-text-3)]">No playback devices found</p>
+            <p className="text-xs text-[var(--af-text-3)]">{t('onboarding.audioNoPlaybackDevices')}</p>
           )}
           {bar(sysRms, sysHeard)}
         </div>
 
         <div className="flex items-center justify-between gap-3">
-          <p className="text-xs text-[var(--af-text-3)]">{status}</p>
+          <p className="text-xs text-[var(--af-text-3)]">{t(status.key, status.values)}</p>
           <button
             type="button"
             disabled={isFinishing}
             onClick={() => void loadDevicesAndStart()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--af-border)] px-2.5 py-1.5 text-xs text-[var(--af-text-2)] hover:bg-[var(--af-panel-2)]"
           >
-            <RefreshCw size={12} /> {isMacOS ? 'Retest audio' : 'Refresh devices'}
+            <RefreshCw size={12} /> {isMacOS ? t('onboarding.audioRetest') : t('onboarding.audioRefreshDevices')}
           </button>
         </div>
 
-        {error && <p className="text-center text-xs text-af-warning break-words">{error}</p>}
+        {error && (
+          <p className="text-center text-xs text-af-warning break-words">
+            {typeof error === 'string' ? error : t(error.key, error.values)}
+          </p>
+        )}
         <p className="text-center text-xs text-[var(--af-text-3)]">
-          You can finish even if a meter stays quiet — fix devices later in Settings → Recording.
+          {t('onboarding.audioFinishHint')}
         </p>
 
-        <button
+        <Button
           type="button"
           disabled={isFinishing}
           onClick={() => void finish()}
-          className="w-full h-11 rounded-xl bg-[var(--af-accent)] text-sm font-semibold text-white shadow-sm transition hover:brightness-110 active:scale-[0.99]"
+          className="h-11 w-full"
         >
-          {micHeard || sysHeard ? 'Continue' : 'Skip for now'}
-        </button>
+          {t(micHeard || sysHeard ? 'onboarding.continue' : 'onboarding.skipForNow')}
+        </Button>
       </div>
     </OnboardingContainer>
   );
@@ -440,6 +452,7 @@ function DeviceSelect({
   linuxRole?: 'Input' | 'Output';
   onChange: (name: string) => void;
 }) {
+  const { t } = useI18n();
   return (
     <Select value={value} onValueChange={onChange}>
       <SelectTrigger aria-label={label}>
@@ -447,7 +460,7 @@ function DeviceSelect({
       </SelectTrigger>
       <SelectContent>
         {linuxRole && devices.some(device => device.is_default) && (
-          <SelectItem value={`default (${linuxRole.toLowerCase()})`}>System default</SelectItem>
+          <SelectItem value={`default (${linuxRole.toLowerCase()})`}>{t('recording.systemDefault')}</SelectItem>
         )}
         {value === UNAVAILABLE_DEVICE_VALUE && (
           <SelectItem value={UNAVAILABLE_DEVICE_VALUE} disabled>Saved device unavailable</SelectItem>

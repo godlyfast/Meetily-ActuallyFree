@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
-import { useSidebar } from './Sidebar/SidebarProvider';
 import { invoke } from '@tauri-apps/api/core';
 import { Button } from '@/components/ui/button';
+import { Progress } from '@/components/ui/progress';
 import { useOllamaDownload } from '@/contexts/OllamaDownloadContext';
 import { BuiltInModelManager } from '@/components/BuiltInModelManager';
 import { Input } from '@/components/ui/input';
@@ -16,7 +16,6 @@ import {
 } from '@/components/ui/select';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Switch } from '@/components/ui/switch';
 import { Lock, Unlock, Eye, EyeOff, RefreshCw, CheckCircle2, XCircle, ChevronDown, ChevronUp, Download, ExternalLink, Check, ChevronsUpDown } from 'lucide-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
@@ -39,6 +38,9 @@ import {
 } from '@/lib/claude-cli';
 import { toast } from 'sonner';
 import { claudeOutputBudget, parseClaudeOutputTokens } from '@/lib/claude-output-tokens';
+import { isComposing, preventImeDismiss } from '@/lib/keyboard';
+import { modelErrorDetail } from '@/lib/model-display';
+import { LOCALES, tNow, translate, useI18n } from '@/i18n';
 
 export interface ModelConfig {
   provider: 'ollama' | 'groq' | 'claude' | 'claude-cli' | 'openai' | 'openrouter' | 'builtin-ai' | 'custom-openai';
@@ -115,6 +117,9 @@ const GROQ_FALLBACK_MODELS = [
   'gemma2-9b-it',
 ];
 
+// A search entered in another interface language still finds the same model.
+const LOADED_TERMS = LOCALES.map(({ id }) => translate(id, 'models.loaded').toLowerCase());
+
 interface ModelSettingsModalProps {
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
@@ -130,6 +135,7 @@ export function ModelSettingsModal({
   skipInitialFetch = false,
   layout = 'inline',
 }: ModelSettingsModalProps) {
+  const { t, locale } = useI18n();
   // Use ConfigContext if available, fallback to props for backward compatibility
   const configContext = useConfig();
   const modelConfig = configContext?.modelConfig || propsModelConfig;
@@ -138,12 +144,10 @@ export function ModelSettingsModal({
   const updateProviderApiKey = configContext?.updateProviderApiKey;
 
   const [models, setModels] = useState<OllamaModel[]>([]);
-  const [error, setError] = useState<string>('');
+  const [hasOllamaError, setHasOllamaError] = useState(false);
   const [apiKey, setApiKey] = useState<string | null>(modelConfig.apiKey || null);
   const [showApiKey, setShowApiKey] = useState<boolean>(false);
   const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(!!modelConfig.apiKey?.trim());
-  const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
-  const { serverAddress } = useSidebar();
   const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>([]);
   const [openRouterError, setOpenRouterError] = useState<string>('');
   const [isLoadingOpenRouter, setIsLoadingOpenRouter] = useState<boolean>(false);
@@ -152,9 +156,6 @@ export function ModelSettingsModal({
   const [lastFetchedEndpoint, setLastFetchedEndpoint] = useState<string>(modelConfig.ollamaEndpoint || '');
   const [endpointValidationState, setEndpointValidationState] = useState<'valid' | 'invalid' | 'none'>('none');
   const [hasAutoFetched, setHasAutoFetched] = useState<boolean>(false);
-  const hasSyncedFromParent = useRef<boolean>(false);
-  const hasLoadedInitialConfig = useRef<boolean>(false);
-  const [autoGenerateEnabled, setAutoGenerateEnabled] = useState<boolean>(true); // Default to true
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isEndpointSectionCollapsed, setIsEndpointSectionCollapsed] = useState<boolean>(true); // Collapsed by default
   const [ollamaNotInstalled, setOllamaNotInstalled] = useState<boolean>(false); // Track if Ollama is not installed
@@ -286,11 +287,7 @@ export function ModelSettingsModal({
 
   useEffect(() => {
     const fetchModelConfig = async () => {
-      // If parent component manages config, skip fetch and just mark as loaded
-      if (skipInitialFetch) {
-        hasLoadedInitialConfig.current = true;
-        return;
-      }
+      if (skipInitialFetch) return;
 
       try {
         const data = (await invoke('api_get_model_config')) as any;
@@ -315,7 +312,6 @@ export function ModelSettingsModal({
             setOllamaEndpoint(data.ollamaEndpoint);
             // Don't set lastFetchedEndpoint here - it will be set after successful model fetch
           }
-          hasLoadedInitialConfig.current = true; // Mark that initial config is loaded
 
           // Sync the Claude Code CLI path when that provider is already active
           if (data.provider === 'claude-cli') {
@@ -342,28 +338,11 @@ export function ModelSettingsModal({
         }
       } catch (error) {
         console.error('Failed to fetch model config:', error);
-        hasLoadedInitialConfig.current = true; // Mark as loaded even on error
       }
     };
 
     fetchModelConfig();
   }, [skipInitialFetch]);
-
-  // Fetch auto-generate setting on mount
-  useEffect(() => {
-    const fetchAutoGenerateSetting = async () => {
-      try {
-        const enabled = (await invoke('api_get_auto_generate_setting')) as boolean;
-        setAutoGenerateEnabled(enabled);
-        console.log('Auto-generate setting loaded:', enabled);
-      } catch (err) {
-        console.error('Failed to fetch auto-generate setting:', err);
-        // Keep default value (true) on error
-      }
-    };
-
-    fetchAutoGenerateSetting();
-  }, []);
 
   // Sync ollamaEndpoint state when modelConfig.ollamaEndpoint changes from parent
   useEffect(() => {
@@ -372,21 +351,11 @@ export function ModelSettingsModal({
       setOllamaEndpoint(endpoint);
       // Don't set lastFetchedEndpoint here - only after successful model fetch
     }
-    // Only mark as synced if we have a valid provider (prevents race conditions during init)
-    if (modelConfig.provider) {
-      hasSyncedFromParent.current = true; // Mark that we've received prop value
-    }
   }, [modelConfig.ollamaEndpoint, modelConfig.provider]);
 
   // Sync custom OpenAI state from modelConfig (context or props)
   useEffect(() => {
     if (modelConfig.provider === 'custom-openai') {
-      console.log('Syncing custom OpenAI fields from ConfigContext:', {
-        endpoint: modelConfig.customOpenAIEndpoint,
-        model: modelConfig.customOpenAIModel,
-        hasApiKey: !!modelConfig.customOpenAIApiKey,
-      });
-
       // Always sync from modelConfig (which comes from context if available)
       setCustomOpenAIEndpoint(modelConfig.customOpenAIEndpoint || '');
       setCustomOpenAIModel(modelConfig.customOpenAIModel || '');
@@ -410,7 +379,7 @@ export function ModelSettingsModal({
     if (modelConfig.provider !== 'ollama') {
       setHasAutoFetched(false); // Reset flag so it can auto-fetch again if user switches back
       setModels([]); // Clear models list
-      setError(''); // Clear any error state
+      setHasOllamaError(false);
       setOllamaNotInstalled(false); // Reset installation status
     }
   }, [modelConfig.provider]);
@@ -427,12 +396,12 @@ export function ModelSettingsModal({
         // Restore cached models and update tracking
         setModels(cachedModels);
         setLastFetchedEndpoint(ollamaEndpoint.trim());
-        setError('');
+        setHasOllamaError(false);
       } else {
         // No cache - clear models and allow refetch
         setHasAutoFetched(false);
         setModels([]);
-        setError('');
+        setHasOllamaError(false);
       }
     }
   }, [ollamaEndpoint, lastFetchedEndpoint, modelConfig.provider]);
@@ -467,16 +436,15 @@ export function ModelSettingsModal({
 
     // Validate URL if provided
     if (trimmedEndpoint && !validateOllamaEndpoint(trimmedEndpoint)) {
-      const errorMsg = 'Invalid Ollama endpoint URL. Must start with http:// or https://';
-      setError(errorMsg);
+      setHasOllamaError(true);
       if (!silent) {
-        toast.error(errorMsg);
+        toast.error(tNow('modelManagers.invalidOllamaEndpoint'));
       }
       return;
     }
 
     setIsLoadingOllama(true);
-    setError(''); // Clear previous errors
+    setHasOllamaError(false);
 
     try {
       const endpoint = trimmedEndpoint || null;
@@ -490,18 +458,13 @@ export function ModelSettingsModal({
       // Successfully fetched models, Ollama is installed
       setOllamaNotInstalled(false);
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to load Ollama models';
-      setError(errorMsg);
-
-      // Check if error indicates Ollama is not installed
-      if (isOllamaNotInstalledError(errorMsg)) {
-        setOllamaNotInstalled(true);
-      } else {
-        setOllamaNotInstalled(false);
-      }
+      const detail = modelErrorDetail(err);
+      setHasOllamaError(true);
+      // The installation check matches native diagnostics, never UI copy.
+      setOllamaNotInstalled(isOllamaNotInstalledError(detail));
 
       if (!silent) {
-        toast.error(errorMsg);
+        toast.error(detail || tNow('modelManagers.failedToLoadOllamaModels'));
       }
       console.error('Error loading models:', err);
     } finally {
@@ -544,9 +507,7 @@ export function ModelSettingsModal({
       setOpenRouterModels(data);
     } catch (err) {
       console.error('Error loading OpenRouter models:', err);
-      setOpenRouterError(
-        err instanceof Error ? err.message : 'Failed to load OpenRouter models'
-      );
+      setOpenRouterError(modelErrorDetail(err) || tNow('modelManagers.failedToLoadOpenRouterModels'));
     } finally {
       setIsLoadingOpenRouter(false);
     }
@@ -568,7 +529,7 @@ export function ModelSettingsModal({
       }
     } catch (err) {
       console.error('Error loading Built-in AI models:', err);
-      toast.error('Failed to load Built-in AI models');
+      toast.error(tNow('modelManagers.failedToLoadBuiltInAiModels'));
     }
   };
 
@@ -679,7 +640,7 @@ export function ModelSettingsModal({
     let outputTokens = modelConfig.summaryMaxTokens ?? null;
     if (modelConfig.provider === 'claude') {
       try {
-        outputTokens = parseClaudeOutputTokens(summaryMaxTokens, modelConfig.model);
+        outputTokens = parseClaudeOutputTokens(summaryMaxTokens, modelConfig.model, locale);
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
         return;
@@ -699,7 +660,7 @@ export function ModelSettingsModal({
         console.log('Custom OpenAI config saved successfully');
       } catch (err) {
         console.error('Failed to save custom OpenAI config:', err);
-        toast.error('Failed to save custom OpenAI configuration');
+        toast.error(tNow('modelManagers.failedToSaveCustomOpenAIConfig'));
         return;
       }
     }
@@ -725,7 +686,6 @@ export function ModelSettingsModal({
       model: modelConfig.provider === 'custom-openai' ? customOpenAIModel.trim() : modelConfig.model,
     };
     setModelConfig(updatedConfig);
-    console.log('ModelSettingsModal - handleSave - Updated ModelConfig:', updatedConfig);
 
     // Persist confirmed model choice to per-provider cache
     if (updatedConfig.model) {
@@ -745,7 +705,7 @@ export function ModelSettingsModal({
   // Test custom OpenAI connection
   const testCustomOpenAIConnection = async () => {
     if (!customOpenAIEndpoint.trim() || !customOpenAIModel.trim()) {
-      toast.error('Please enter endpoint URL and model name first');
+      toast.error(tNow('modelManagers.enterEndpointAndModel'));
       return;
     }
 
@@ -756,19 +716,12 @@ export function ModelSettingsModal({
         apiKey: customOpenAIApiKey.trim() || null,
         model: customOpenAIModel.trim(),
       });
-      toast.success(result.message || 'Connection successful!');
+      toast.success(result.message || tNow('modelManagers.connectionSuccessful'));
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       toast.error(errorMsg);
     } finally {
       setIsTestingConnection(false);
-    }
-  };
-
-  const handleInputClick = () => {
-    if (isApiKeyLocked) {
-      setIsLockButtonVibrating(true);
-      setTimeout(() => setIsLockButtonVibrating(false), 500);
     }
   };
 
@@ -778,8 +731,8 @@ export function ModelSettingsModal({
 
     // Prevent duplicate downloads (defense in depth - backend also checks)
     if (isDownloading(recommendedModel)) {
-      toast.info(`${recommendedModel} is already downloading`, {
-        description: `Progress: ${Math.round(getProgress(recommendedModel) || 0)}%`
+      toast.info(tNow('modelManagers.alreadyDownloading', { model: recommendedModel }), {
+        description: tNow('modelManagers.progressPercent', { percent: Math.round(getProgress(recommendedModel) || 0) })
       });
       return;
     }
@@ -800,16 +753,15 @@ export function ModelSettingsModal({
       // Note: Model is NOT auto-selected - user must explicitly choose it
       // This respects the database as the single source of truth
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to download model';
       console.error('Error downloading model:', err);
 
       // Check if Ollama is not installed and show appropriate error
-      if (isOllamaNotInstalledError(errorMsg)) {
-        toast.error('Ollama is not installed', {
-          description: 'Please download and install Ollama before downloading models.',
+      if (isOllamaNotInstalledError(modelErrorDetail(err))) {
+        toast.error(tNow('modelManagers.ollamaNotInstalled'), {
+          description: tNow('modelManagers.installOllamaFirst'),
           duration: 7000,
           action: {
-            label: 'Download',
+            label: tNow('modelManagers.download'),
             onClick: () => invoke('open_external_url', { url: 'https://ollama.com/download' })
           }
         });
@@ -829,11 +781,10 @@ export function ModelSettingsModal({
         endpoint
       });
 
-      toast.success(`Model ${modelName} deleted`);
+      toast.success(tNow('modelManagers.namedModelDeleted', { model: modelName }));
       await fetchOllamaModels(true); // Refresh list
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to delete model';
-      toast.error(errorMsg);
+      toast.error(modelErrorDetail(err) || tNow('modelManagers.failedToDeleteModel'));
       console.error('Error deleting model:', err);
     }
   };
@@ -866,12 +817,11 @@ export function ModelSettingsModal({
 
     const query = searchQuery.toLowerCase();
     const isLoaded = modelConfig.model === model.name;
-    const loadedText = isLoaded ? 'loaded' : '';
 
     return (
       model.name.toLowerCase().includes(query) ||
       model.size.toLowerCase().includes(query) ||
-      loadedText.includes(query)
+      (isLoaded && LOADED_TERMS.some(term => term.includes(query)))
     );
   });
 
@@ -879,15 +829,16 @@ export function ModelSettingsModal({
     <div>
       <div className="space-y-4">
         <div>
-          <Label>Summarization Model</Label>
-          <div className="flex space-x-2 mt-1">
+          <Label htmlFor="summary-provider">Summarization Model</Label>
+          <div className="mt-1 flex flex-wrap gap-2">
             <Select
               value={modelConfig.provider}
               onValueChange={(value) => {
                 const provider = value as ModelConfig['provider'];
+                setShowApiKey(false);
 
                 // Clear error state when switching providers
-                setError('');
+                setHasOllamaError(false);
 
                 // Save current provider's model to localStorage before switching
                 const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
@@ -951,14 +902,14 @@ export function ModelSettingsModal({
                 }
               }}
             >
-              <SelectTrigger>
+              <SelectTrigger id="summary-provider" className="min-w-0 flex-1 basis-52">
                 <SelectValue placeholder="Select provider" />
               </SelectTrigger>
               <SelectContent className="max-h-64 overflow-y-auto">
-                <SelectItem value="builtin-ai">Built-in AI (Offline, No API needed)</SelectItem>
-                <SelectItem value="claude">Claude (API key)</SelectItem>
-                <SelectItem value="claude-cli">Claude Code CLI (Claude subscription)</SelectItem>
-                <SelectItem value="custom-openai">Custom Server (OpenAI)</SelectItem>
+                <SelectItem value="builtin-ai">{t('modelManagers.providerBuiltInAi')}</SelectItem>
+                <SelectItem value="claude">{t('modelManagers.providerClaude')}</SelectItem>
+                <SelectItem value="claude-cli">{t('modelManagers.providerClaudeCli')}</SelectItem>
+                <SelectItem value="custom-openai">{t('modelManagers.providerCustomServer')}</SelectItem>
                 <SelectItem value="groq">Groq</SelectItem>
                 <SelectItem value="ollama">Ollama</SelectItem>
                 <SelectItem value="openai">OpenAI</SelectItem>
@@ -973,17 +924,25 @@ export function ModelSettingsModal({
                     variant="outline"
                     role="combobox"
                     aria-expanded={modelComboboxOpen}
-                    className="flex-1 max-w-[200px] justify-between font-normal"
+                    aria-label={`Summary model: ${modelConfig.model || 'Select model'}`}
+                    className="min-w-0 flex-1 basis-40 justify-between font-normal"
                   >
                     <span className="truncate">
-                      {modelConfig.model || "Select model..."}
+                      {modelConfig.model || t('modelManagers.selectModel')}
                     </span>
                     <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
                   </Button>
                 </PopoverTrigger>
-                <PopoverContent className="w-[250px] p-0" align="start">
-                  <Command>
-                    <CommandInput placeholder="Search models..." />
+                <PopoverContent
+                  className="w-[250px] p-0"
+                  align="start"
+                  onEscapeKeyDown={preventImeDismiss}
+                >
+                  <Command label={t('modelManagers.searchModels')}>
+                    <CommandInput
+                      placeholder={t('modelManagers.searchModels')}
+                      onKeyDown={(event) => { if (isComposing(event)) event.stopPropagation(); }}
+                    />
                     <CommandList className="max-h-[300px]">
                       {(modelConfig.provider === 'openrouter' && isLoadingOpenRouter) ||
                        (modelConfig.provider === 'openai' && isLoadingOpenAI) ||
@@ -991,11 +950,11 @@ export function ModelSettingsModal({
                        (modelConfig.provider === 'groq' && isLoadingGroq) ? (
                         <div className="py-6 text-center text-sm text-muted-foreground">
                           <RefreshCw className="mx-auto h-4 w-4 animate-spin mb-2" />
-                          Loading models...
+                          {t('modelManagers.loadingModels')}
                         </div>
                       ) : (
                         <>
-                          <CommandEmpty>No models found.</CommandEmpty>
+                          <CommandEmpty>{t('modelManagers.noModelsFound')}</CommandEmpty>
                           <CommandGroup>
                             {modelOptions[modelConfig.provider]?.map((model) => (
                               <CommandItem
@@ -1030,7 +989,7 @@ export function ModelSettingsModal({
         {modelConfig.provider === 'custom-openai' && (
           <div className="space-y-4 border-t pt-4">
             <div>
-              <Label htmlFor="custom-endpoint">Endpoint URL *</Label>
+              <Label htmlFor="custom-endpoint">{t('modelManagers.endpointUrl')}</Label>
               <Input
                 id="custom-endpoint"
                 value={customOpenAIEndpoint}
@@ -1039,65 +998,67 @@ export function ModelSettingsModal({
                 className="mt-1"
               />
               <p className="text-xs text-muted-foreground mt-1">
-                Base URL of the OpenAI-compatible API
+                {t('modelManagers.baseUrlHint')}
               </p>
             </div>
 
             <div>
-              <Label htmlFor="custom-model">Model Name *</Label>
+              <Label htmlFor="custom-model">{t('modelManagers.modelNameLabel')}</Label>
               <Input
                 id="custom-model"
                 value={customOpenAIModel}
                 onChange={(e) => setCustomOpenAIModel(e.target.value)}
-                placeholder="gpt-4, llama-3-70b, etc."
+                placeholder={t('modelManagers.modelNamePlaceholder')}
                 className="mt-1"
               />
               <p className="text-xs text-muted-foreground mt-1">
-                Model identifier to use for requests
+                {t('modelManagers.modelIdentifierHint')}
               </p>
             </div>
 
             <div>
-              <Label htmlFor="custom-api-key">API Key (optional)</Label>
+              <Label htmlFor="custom-api-key">{t('modelManagers.apiKeyOptional')}</Label>
               <Input
                 id="custom-api-key"
                 type="password"
                 value={customOpenAIApiKey}
                 onChange={(e) => setCustomOpenAIApiKey(e.target.value)}
-                placeholder="Leave empty if not required"
+                placeholder={t('modelManagers.leaveEmptyIfNotRequired')}
                 className="mt-1"
               />
             </div>
 
             {/* Advanced Options (Collapsible) */}
             <div>
-              <div
-                className="flex items-center justify-between cursor-pointer py-2"
+              <button
+                type="button"
+                aria-expanded={isCustomOpenAIAdvancedOpen}
+                className="flex w-full items-center justify-between rounded-md py-2 text-sm font-medium hover:text-af-accent"
                 onClick={() => setIsCustomOpenAIAdvancedOpen(!isCustomOpenAIAdvancedOpen)}
               >
-                <Label className="cursor-pointer">Advanced Options</Label>
+                {t('modelManagers.advancedOptions')}
                 {isCustomOpenAIAdvancedOpen ? (
                   <ChevronUp className="h-4 w-4 text-muted-foreground" />
                 ) : (
                   <ChevronDown className="h-4 w-4 text-muted-foreground" />
                 )}
-              </div>
+              </button>
 
               {isCustomOpenAIAdvancedOpen && (
                 <div className="space-y-3 pl-2 border-l-2 border-muted mt-2">
                   <div>
-                    <Label htmlFor="custom-max-tokens">Max Tokens</Label>
+                    <Label htmlFor="custom-max-tokens">{t('modelManagers.maxTokens')}</Label>
                     <Input
                       id="custom-max-tokens"
                       type="number"
                       value={customMaxTokens}
                       onChange={(e) => setCustomMaxTokens(e.target.value)}
-                      placeholder="e.g., 4096"
+                      placeholder={t('modelManagers.exampleValue', { value: '4096' })}
                       className="mt-1"
                     />
                   </div>
                   <div>
-                    <Label htmlFor="custom-temperature">Temperature (0.0-2.0)</Label>
+                    <Label htmlFor="custom-temperature">{t('modelManagers.temperatureLabel')}</Label>
                     <Input
                       id="custom-temperature"
                       type="number"
@@ -1106,12 +1067,12 @@ export function ModelSettingsModal({
                       max="2"
                       value={customTemperature}
                       onChange={(e) => setCustomTemperature(e.target.value)}
-                      placeholder="e.g., 0.7"
+                      placeholder={t('modelManagers.exampleValue', { value: '0.7' })}
                       className="mt-1"
                     />
                   </div>
                   <div>
-                    <Label htmlFor="custom-top-p">Top P (0.0-1.0)</Label>
+                    <Label htmlFor="custom-top-p">{t('modelManagers.topPLabel')}</Label>
                     <Input
                       id="custom-top-p"
                       type="number"
@@ -1120,7 +1081,7 @@ export function ModelSettingsModal({
                       max="1"
                       value={customTopP}
                       onChange={(e) => setCustomTopP(e.target.value)}
-                      placeholder="e.g., 0.9"
+                      placeholder={t('modelManagers.exampleValue', { value: '0.9' })}
                       className="mt-1"
                     />
                   </div>
@@ -1140,12 +1101,12 @@ export function ModelSettingsModal({
               {isTestingConnection ? (
                 <>
                   <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
-                  Testing Connection...
+                  {t('modelManagers.testingConnection')}
                 </>
               ) : (
                 <>
                   <CheckCircle2 className="mr-2 h-4 w-4" />
-                  Test Connection
+                  {t('modelManagers.testConnection')}
                 </>
               )}
             </Button>
@@ -1154,31 +1115,27 @@ export function ModelSettingsModal({
 
         {requiresApiKey && (
           <div>
-            <Label>API Key</Label>
+            <Label htmlFor="summary-api-key">{t('modelManagers.apiKey')}</Label>
             <div className="relative mt-1">
               <Input
+                id="summary-api-key"
                 type={showApiKey ? 'text' : 'password'}
                 value={apiKey || ''}
                 onChange={(e) => setApiKey(e.target.value)}
                 disabled={isApiKeyLocked}
-                placeholder="Enter your API key"
+                placeholder={t('modelManagers.enterApiKey')}
                 className="pr-24"
               />
-              {isApiKeyLocked && apiKey?.trim() && (
-                <div
-                  onClick={handleInputClick}
-                  className="absolute inset-0 flex items-center justify-center bg-muted/50 rounded-md cursor-not-allowed"
-                />
-              )}
               <div className="absolute inset-y-0 right-0 pr-1 flex items-center space-x-1">
                 {apiKey?.trim() && (
                   <Button
                     type="button"
                     variant="ghost"
-                    size="icon"
+                    size="icon-sm"
                     onClick={() => setIsApiKeyLocked(!isApiKeyLocked)}
-                    className={isLockButtonVibrating ? 'animate-vibrate text-af-danger' : ''}
-                    title={isApiKeyLocked ? 'Unlock to edit' : 'Lock to prevent editing'}
+                    aria-label={t(isApiKeyLocked ? 'modelManagers.unlockToEdit' : 'modelManagers.lockToPreventEditing')}
+                    className={isApiKeyLocked ? 'text-af-accent' : ''}
+                    title={t(isApiKeyLocked ? 'modelManagers.unlockToEdit' : 'modelManagers.lockToPreventEditing')}
                   >
                     {isApiKeyLocked ? <Lock /> : <Unlock />}
                   </Button>
@@ -1186,8 +1143,9 @@ export function ModelSettingsModal({
                 <Button
                   type="button"
                   variant="ghost"
-                  size="icon"
+                  size="icon-sm"
                   onClick={() => setShowApiKey(!showApiKey)}
+                  aria-label={t(showApiKey ? 'modelManagers.hideApiKey' : 'modelManagers.showApiKey')}
                 >
                   {showApiKey ? <EyeOff /> : <Eye />}
                 </Button>
@@ -1201,7 +1159,7 @@ export function ModelSettingsModal({
             own field (Custom Server) or uses its own default. */}
         {modelConfig.provider === 'claude' && (
           <div>
-            <Label htmlFor="summary-max-tokens">Maximum summary length (optional)</Label>
+            <Label htmlFor="summary-max-tokens">{t('modelManagers.maximumSummaryLength')}</Label>
             <Input
               id="summary-max-tokens"
               type="number"
@@ -1214,43 +1172,47 @@ export function ModelSettingsModal({
               className="mt-1"
             />
             <p className="text-xs text-muted-foreground mt-1">
-              Leave empty for the app default of {claudeOutputBudget(modelConfig.model).defaultTokens.toLocaleString()} output tokens.
-              You can choose up to {claudeOutputBudget(modelConfig.model).maximum.toLocaleString()} for this model.
-              A higher limit allows longer summaries and may increase API usage. Incomplete responses are reported as errors.
+              {t('modelManagers.summaryMaxTokensHint', {
+                default: claudeOutputBudget(modelConfig.model).defaultTokens.toLocaleString(locale === 'en' ? undefined : locale),
+                maximum: claudeOutputBudget(modelConfig.model).maximum.toLocaleString(locale === 'en' ? undefined : locale),
+              })}
             </p>
           </div>
         )}
 
         {modelConfig.provider === 'ollama' && (
           <div>
-            <div
-              className="flex items-center justify-between cursor-pointer py-2"
+            <button
+              type="button"
+              aria-expanded={!isEndpointSectionCollapsed}
+              className="flex w-full items-center justify-between rounded-md py-2 text-sm font-medium hover:text-af-accent"
               onClick={() => setIsEndpointSectionCollapsed(!isEndpointSectionCollapsed)}
             >
-              <Label className="cursor-pointer">Custom Endpoint (optional)</Label>
+              {t('modelManagers.customEndpoint')}
               {isEndpointSectionCollapsed ? (
                 <ChevronDown className="h-4 w-4 text-muted-foreground" />
               ) : (
                 <ChevronUp className="h-4 w-4 text-muted-foreground" />
               )}
-            </div>
+            </button>
 
             {!isEndpointSectionCollapsed && (
               <>
                 <p className="text-sm text-muted-foreground mt-1 mb-2">
-                  Leave empty or enter a custom endpoint (e.g., http://x.yy.zz:11434)
+                  {t('modelManagers.customEndpointHint')}
                 </p>
                 <div className="flex gap-2 mt-1">
                   <div className="relative flex-1">
                     <Input
                       type="url"
+                      aria-label={t('modelManagers.customEndpoint')}
                       value={ollamaEndpoint}
                       onChange={(e) => {
                         setOllamaEndpoint(e.target.value);
                         // Clear models and errors when endpoint changes to avoid showing stale data
                         if (e.target.value.trim() !== lastFetchedEndpoint.trim()) {
                           setModels([]);
-                          setError(''); // Clear error state
+                          setHasOllamaError(false);
                         }
                       }}
                       placeholder="http://localhost:11434"
@@ -1277,20 +1239,20 @@ export function ModelSettingsModal({
                     {isLoadingOllama ? (
                       <>
                         <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
-                        Fetching...
+                        {t('modelManagers.fetching')}
                       </>
                     ) : (
                       <>
                         <RefreshCw className="mr-2 h-4 w-4" />
-                        Fetch Models
+                        {t('modelManagers.fetchModels')}
                       </>
                     )}
                   </Button>
                 </div>
-                {ollamaEndpointChanged && !error && (
+                {ollamaEndpointChanged && !hasOllamaError && (
                   <Alert className="mt-3 border-af-warning/35 bg-af-warning/10">
                     <AlertDescription className="text-af-text">
-                      Endpoint changed. Please click "Fetch Models" to load models from the new endpoint before saving.
+                      {t('modelManagers.endpointChangedBeforeSave')}
                     </AlertDescription>
                   </Alert>
                 )}
@@ -1302,11 +1264,11 @@ export function ModelSettingsModal({
         {modelConfig.provider === 'ollama' && (
           <div>
             <div className="flex items-center justify-between mb-4">
-              <h4 className="text-sm font-bold">Available Ollama Models</h4>
+              <h4 className="text-sm font-bold">{t('modelManagers.availableOllamaModels')}</h4>
               {lastFetchedEndpoint && models.length > 0 && (
                 <div className="flex items-center gap-2 text-sm">
                   <span className="text-muted-foreground">Using:</span>
-                  <code className="px-2 py-1 bg-muted rounded text-xs">
+                  <code className="min-w-0 rounded bg-muted px-2 py-1 text-xs [overflow-wrap:anywhere]">
                     {lastFetchedEndpoint || 'http://localhost:11434'}
                   </code>
                 </div>
@@ -1315,6 +1277,7 @@ export function ModelSettingsModal({
             {models.length > 0 && (
               <div className="mb-4">
                 <Input
+                  aria-label="Search Ollama models"
                   placeholder="Search models..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -1325,7 +1288,7 @@ export function ModelSettingsModal({
             {isLoadingOllama ? (
               <div className="text-center py-8 text-muted-foreground">
                 <RefreshCw className="mx-auto h-8 w-8 animate-spin mb-2" />
-                Loading models...
+                {t('modelManagers.loadingModels')}
               </div>
             ) : models.length === 0 ? (
               <div className="space-y-3">
@@ -1334,7 +1297,7 @@ export function ModelSettingsModal({
                   <div className="space-y-4">
                     <Alert className="border-af-warning/35 bg-af-warning/10">
                       <AlertDescription className="text-af-text">
-                        Ollama is not installed or not running. Please download and install Ollama to use local models.
+                        {t('modelManagers.ollamaNotInstalledHint')}
                       </AlertDescription>
                     </Alert>
                     <Button
@@ -1344,10 +1307,10 @@ export function ModelSettingsModal({
                       className="w-full bg-af-accent hover:bg-af-accent-hover"
                     >
                       <ExternalLink className="mr-2 h-4 w-4" />
-                      Download Ollama
+                      {t('modelManagers.downloadOllama')}
                     </Button>
                     <div className="text-sm text-muted-foreground text-center">
-                      After installing Ollama, restart this application and click "Fetch Models" to continue.
+                      {t('modelManagers.afterInstallingOllama')}
                     </div>
                   </div>
                 ) : (
@@ -1356,8 +1319,8 @@ export function ModelSettingsModal({
                     <Alert className="mb-4">
                       <AlertDescription>
                         {ollamaEndpointChanged
-                          ? 'Endpoint changed. Click "Fetch Models" to load models from the new endpoint.'
-                          : 'No models found. Download a recommended model or click "Fetch Models" to load available Ollama models.'}
+                          ? t('modelManagers.endpointChanged')
+                          : t('modelManagers.noOllamaModels')}
                       </AlertDescription>
                     </Alert>
                     {!ollamaEndpointChanged && (
@@ -1367,17 +1330,17 @@ export function ModelSettingsModal({
                           size="sm"
                           onClick={downloadRecommendedModel}
                           disabled={isDownloading('gemma3:1b')}
-                          className="w-full"
+                          className="h-auto min-h-8 w-full whitespace-normal py-1.5"
                         >
                           {isDownloading('gemma3:1b') ? (
                             <>
                               <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
-                              Downloading gemma3:1b...
+                              {t('modelManagers.downloadingModel', { model: 'gemma3:1b' })}
                             </>
                           ) : (
                             <>
                               <Download className="mr-2 h-4 w-4" />
-                              Download gemma3:1b (Recommended, ~800MB)
+                              {t('modelManagers.downloadRecommendedGemma')}
                             </>
                           )}
                         </Button>
@@ -1386,17 +1349,12 @@ export function ModelSettingsModal({
                         {isDownloading('gemma3:1b') && getProgress('gemma3:1b') !== undefined && (
                           <div className="bg-af-panel rounded-md border p-3">
                             <div className="flex items-center justify-between mb-2">
-                              <span className="text-sm font-medium text-af-accent">Downloading gemma3:1b</span>
+                              <span className="text-sm font-medium text-af-accent">{t('modelManagers.downloadingModelLabel', { model: 'gemma3:1b' })}</span>
                               <span className="text-sm font-semibold text-af-accent">
                                 {Math.round(getProgress('gemma3:1b')!)}%
                               </span>
                             </div>
-                            <div className="w-full h-2 bg-af-hover rounded-full overflow-hidden">
-                              <div
-                                className="h-full bg-af-panel-2 rounded-full transition-all duration-300"
-                                style={{ width: `${getProgress('gemma3:1b')}%` }}
-                              />
-                            </div>
+                          <Progress aria-label={t('modelManagers.downloadingModelLabel', { model: 'gemma3:1b' })} value={getProgress('gemma3:1b')} className="h-2" />
                           </div>
                         )}
                       </div>
@@ -1409,50 +1367,37 @@ export function ModelSettingsModal({
                 {filteredModels.length === 0 ? (
                   <Alert>
                     <AlertDescription>
-                      No models found matching "{searchQuery}". Try a different search term.
+                      {t('modelManagers.noModelsMatching', { query: searchQuery })}
                     </AlertDescription>
                   </Alert>
                 ) : (
-                  <div className="grid gap-4">
+                  <div className="grid min-w-0 grid-cols-1 gap-2">
                     {filteredModels.map((model) => {
                       const progress = getProgress(model.name);
                       const modelIsDownloading = isDownloading(model.name);
 
                       return (
-                        <div
-                          key={model.id}
-                          className={cn(
-                            'bg-card p-2 m-0 rounded-md border transition-colors',
-                            modelConfig.model === model.name
-                              ? 'ring-1 ring-af-accent/50 border-af-accent/40 background-blue-100'
-                              : 'hover:bg-muted/50',
-                            !modelIsDownloading && 'cursor-pointer'
-                          )}
-                          onClick={() => {
-                            if (!modelIsDownloading) {
-                              setModelConfig((prev: ModelConfig) => ({ ...prev, model: model.name }))
-                            }
-                          }}
-                        >
-                          <div>
-                            <b className="font-bold">{model.name}&nbsp;</b>
-                            <span className="text-muted-foreground">with a size of </span>
-                            <span className="font-mono font-bold text-sm">{model.size}</span>
-                          </div>
+                        <div key={model.id}>
+                          <button
+                            type="button"
+                            disabled={modelIsDownloading}
+                            aria-pressed={modelConfig.model === model.name}
+                            onClick={() => setModelConfig((prev: ModelConfig) => ({ ...prev, model: model.name }))}
+                            className="flex w-full items-center gap-3 rounded-lg border border-af-border-strong bg-af-panel px-3 py-2.5 text-left text-sm hover:bg-af-hover disabled:cursor-wait aria-pressed:border-af-accent aria-pressed:bg-af-accent/10"
+                          >
+                            <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{model.name}</span>
+                            <span className="text-xs tabular-nums text-af-text-3">{model.size}</span>
+                            {modelConfig.model === model.name && <Check size={16} className="shrink-0 text-af-accent" />}
+                          </button>
 
                           {/* Progress bar for downloading models */}
                           {modelIsDownloading && progress !== undefined && (
                             <div className="mt-3 pt-3 border-t border-af-border">
                               <div className="flex items-center justify-between mb-2">
-                                <span className="text-sm font-medium text-af-accent">Downloading...</span>
+                                <span className="text-sm font-medium text-af-accent">{t('modelManagers.downloading')}</span>
                                 <span className="text-sm font-semibold text-af-accent">{Math.round(progress)}%</span>
                               </div>
-                              <div className="w-full h-2 bg-af-hover rounded-full overflow-hidden">
-                                <div
-                                  className="h-full bg-af-panel-2 rounded-full transition-all duration-300"
-                                  style={{ width: `${progress}%` }}
-                                />
-                              </div>
+                          <Progress aria-label={t('modelManagers.downloadingModelLabel', { model: model.name })} value={progress} className="h-2" />
                             </div>
                           )}
                         </div>
@@ -1489,35 +1434,9 @@ export function ModelSettingsModal({
         )}
       </div>
 
-      {/* Auto-generate summaries toggle */}
-      {/* <div className="mt-6 pt-6 border-t border-af-border">
-        <div className="flex items-center justify-between">
-          <div className="flex-1">
-            <Label htmlFor="auto-generate" className="text-base font-medium">
-              Auto-generate summaries
-            </Label>
-            <p className="text-sm text-muted-foreground mt-1">
-              Automatically generate summary when opening meetings without one
-            </p>
-          </div>
-          <Switch
-            id="auto-generate"
-            checked={autoGenerateEnabled}
-            onCheckedChange={setAutoGenerateEnabled}
-          />
-        </div>
-      </div> */}
-
       <div className="mt-6 flex justify-end">
-        <Button
-          className={cn(
-            'px-4 text-sm font-medium text-white rounded-md focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-af-accent/50',
-            isDoneDisabled ? 'bg-af-active cursor-not-allowed' : 'bg-af-accent hover:bg-af-accent-hover'
-          )}
-          onClick={handleSave}
-          disabled={isDoneDisabled}
-        >
-          Save
+        <Button type="button" onClick={handleSave} disabled={isDoneDisabled}>
+          {t('modelManagers.save')}
         </Button>
       </div>
     </div>

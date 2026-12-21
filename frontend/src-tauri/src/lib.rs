@@ -37,6 +37,7 @@ pub mod analytics;
 pub mod api;
 pub mod app_update;
 pub mod audio;
+mod auto_export;
 pub mod claude_cli;
 pub mod config;
 pub mod console_utils;
@@ -58,6 +59,7 @@ pub mod anthropic;
 pub mod groq;
 pub mod openrouter;
 pub mod live_assistant;
+mod mcp_access;
 pub mod meeting_detection;
 pub mod minibar;
 pub mod parakeet_engine;
@@ -468,12 +470,9 @@ pub fn run() {
 
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            log_info!(
-                "Second app instance requested with args: {:?}, cwd: {:?}",
-                args,
-                cwd
-            );
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // Never include arbitrary launch arguments or paths in diagnostics.
+            log_info!("Second app instance requested");
 
             tray::focus_main_window(app);
         }));
@@ -493,6 +492,14 @@ pub fn run() {
         )) as NotificationManagerState<tauri::Wry>)
         .manage(audio::init_system_audio_state())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(tokio::sync::Mutex::new(None))))
+        .on_page_load(|view, load| {
+            // An emit can succeed even with no listeners during a reload.
+            if view.label() == "main"
+                && matches!(load.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                crate::meeting_detection::stop_meeting_detection();
+            }
+        })
         .setup(|_app| {
             if let Err(error) = crash_report::start_session() {
                 log::error!("Failed to initialize crash reporting: {error}");
@@ -540,13 +547,15 @@ pub fn run() {
             // data from the OS app-data dir into the install-local root. Runs
             // BEFORE model/DB init so migrated models + history are picked up.
             crate::paths::migrate_legacy_data(&_app.handle());
+            _app.manage(auto_export::AutoExport::new(crate::paths::install_data_root()));
 
-            // Meeting detection: load persisted settings and start the monitor
-            // if the user enabled it (default off).
+            // Load detection settings. The main WebView signals readiness
+            // after recording consent and both meeting listeners are installed.
             crate::meeting_detection::initialize(&_app.handle());
 
             // Free Whisper/Parakeet VRAM a couple minutes after last STT use.
             audio::common::start_stt_idle_unloader();
+            audio::retranscription::start_notifications(_app.handle().clone());
 
             // Hydrate mic gain (and other recording prefs) into runtime atomics.
             let app_for_prefs = _app.handle().clone();
@@ -738,6 +747,11 @@ pub fn run() {
             get_audio_devices,
             get_check_updates_on_launch,
             set_check_updates_on_launch,
+            mcp_access::mcp_access_status,
+            mcp_access::mcp_access_meetings,
+            mcp_access::mcp_access_review,
+            mcp_access::mcp_access_approve,
+            mcp_access::mcp_access_revoke,
             app_update::download_app_update,
             app_update::cancel_app_update_download,
             app_update::install_downloaded_app_update,
@@ -838,6 +852,7 @@ pub fn run() {
             minibar::enter_compact_mode,
             minibar::exit_compact_mode,
             minibar::is_compact_mode,
+            minibar::compact_bar_pin,
             minibar::stop_recording_from_minibar,
             api::api_get_profile,
             api::api_save_profile,
@@ -861,6 +876,12 @@ pub fn run() {
             api::api_get_meeting_transcripts,
             api::api_save_meeting_title,
             api::api_save_transcript,
+            auto_export::commands::api_get_auto_export,
+            auto_export::commands::api_select_auto_export_folder,
+            auto_export::commands::api_save_auto_export,
+            auto_export::commands::api_retry_auto_exports,
+            auto_export::commands::api_next_auto_export,
+            auto_export::commands::api_finish_auto_export,
             api::open_meeting_folder,
             api::test_backend_connection,
             api::debug_backend_connection,
@@ -883,6 +904,7 @@ pub fn run() {
             summary::commands::api_cancel_summary,
             // Template commands
             summary::template_commands::api_list_templates,
+            summary::template_commands::api_set_default_template,
             summary::template_commands::api_get_template_details,
             summary::template_commands::api_validate_template,
             summary::template_commands::api_save_custom_template,
@@ -966,7 +988,8 @@ pub fn run() {
             utils::open_system_settings,
             // Retranscription commands
             audio::retranscription::start_retranscription_command,
-            audio::retranscription::cancel_retranscription_command,
+            audio::retranscription::control_retranscription,
+            audio::retranscription::retranscription_queue,
             audio::retranscription::is_retranscription_in_progress_command,
             // Import audio commands
             audio::import::select_and_validate_audio_command,
@@ -985,7 +1008,20 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     log::info!("Application exiting, cleaning up resources...");
+                    audio::retranscription::QUEUE.close();
                     tauri::async_runtime::block_on(async {
+                        // Let cancelled workers reap converters and remove their
+                        // temporary files. A native inference may still be in
+                        // progress when quitting; it can no longer publish.
+                        if tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            audio::retranscription::QUEUE.drained(),
+                        ).await.is_err() {
+                            log::warn!("Finishing shutdown with a cancelled transcription still in native code");
+                        }
+                        // Uncommitted work is cancelled. Let any in-flight
+                        // commit finish its mirrors before closing SQLite.
+                        let _publication = audio::retranscription::PUBLICATION.lock().await;
                         // Clean up database connection and checkpoint WAL
                         if let Some(app_state) = _app_handle.try_state::<state::AppState>() {
                             log::info!("Starting database cleanup...");

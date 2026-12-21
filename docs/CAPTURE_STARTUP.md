@@ -38,11 +38,40 @@ OS loopback, installed WebView, model inference or real speech.
 
 ### Launch ownership and readiness
 
+`app/layout.tsx` uses `useRecordingStartup` to wait for setup status and,
+when setup is complete, the pending crash report **before** mounting app
+providers. Finishing onboarding leaves these checks to the reloaded page.
+A rejected diagnostic read lets startup continue; an actual report requires
+the dialog to finish. A slow check offers Retry after eight seconds. The
+current reply remains valid until retry or teardown. Failed setup never
+implies completion.
+
+After that check the shell reads saved devices and `RecordingNotice` reads
+the acknowledgement. A failed notice read or an eight-second wait shows
+the notice for explicit acknowledgement. A failed or incomplete device read
+offers Retry immediately; a slow one offers it after eight seconds. Start
+stays disabled in both cases. A successful read may specify two explicit
+nulls (system defaults). `ConfigProvider` applies that snapshot on the same
+render that enables Start; newer in-memory choices override it per lane,
+including an explicit default or a recovered live switch. The notice is a
+reminder to obtain consent; it cannot obtain participants' consent.
+
+The shell passes two permissions to `RecordingStateProvider`. After setup,
+crash handling and notice acknowledgement, `recoveryAllowed` lets an idle
+recorder [recover interrupted transcripts](RECORDING_CHECKPOINT_RECOVERY.md#recovery-dialog)
+while audio settings are pending or unavailable. `startAllowed` additionally
+requires the device snapshot. It gates `canStart`, `claimStart`, the tray
+listener and [meeting detection](WINDOWS_MEETING_DETECTION.md). Restoring a
+live native recording and manually stopping it work independently of both
+permissions. `meeting-startup.test.tsx` exercises the ordering and recovery
+dialog; `recording-start.test.tsx` covers preflight and the Stop/save handoff.
+
 At `f9006f6`, the native **Start Recording** menu item reloaded `/`, discarding
 idle mutes even on the recorder. The item is now start-only. `tray.rs` focuses
 the main window and emits `request-recording-start`. `TrayRecordingStart`
-listens after setup and notice acknowledgement, then checks for a pending
-click. Both paths use the single-use `take_tray_recording_start` command.
+listens once startup, device settings and acknowledgement are ready, then
+checks for a pending click. Both paths use the single-use
+`take_tray_recording_start` command.
 Native requests expire after 60 seconds. Stop has its own menu action.
 
 `lib/recording-launch.ts` keeps one request in the current main WebView for
@@ -103,6 +132,50 @@ fatal Stop. `tests/lib/meeting-automation.test.ts` and
 `tests/settings/whisper-language.test.tsx` cover launch ownership and cold
 language preparation. These fixtures do not run Next navigation, native
 meeting detection, OS notifications, hardware capture or model inference.
+
+### Consecutive saved recordings
+
+At `bf5fca0`, holding the first local analytics read through the next Stop
+left the recorder at `stopping` with only the first save dispatched. The
+350 ms navigation timer had enabled Start while the original Stop still
+owned the provider's guard. `useRecordingStop` now awaits the navigation
+delay after save and recovery marking, clears live state, then releases
+the guard before idle. `RecordingPostProcessingProvider` ignores replays of
+the last native recording ID before writing session metadata; legacy payloads
+fall back to checking the folder.
+
+The existing completion metrics are snapshotted as scalars. Local counter
+operations run serially outside Stop, with one active and one waiting job
+per WebView. Further metrics are dropped while both slots are occupied;
+non-cancellable store IPC cannot build a backlog. Page/discard events have
+their own equivalent bound. Reporting remains disabled in this fork.
+`tests/hooks/recording-start.test.tsx` controls save and navigation, replays
+completion events, delays then resolves or rejects the first read, rejects
+a page view, and checks ordered metrics and exactly one save per take even
+when the metrics queue fills. This is synthetic IPC, not a native crash
+reproduction or installed-app qualification.
+
+### Native Stop and transcript availability
+
+At `0a15824`, rejection of `get_transcription_status` after a successful
+Stop returned the UI to idle with no SQLite insert. The command registered
+in `src-tauri/src/lib.rs` always returns an empty queue; there is no native
+`transcription-complete` event. `audio/recording_commands.rs` already owns
+the worker wait, then sends `recording-stop-complete` to the main window.
+`useRecordingStop` uses its `call_api` instruction directly. With a recording
+ID and turn count, it reconciles missing events from scoped native history
+within 4 s, then flushes to a synchronous snapshot. Legacy completions still
+allow 4 s for late WebView events. A no-save/error callback does not insert or
+mark the recovery record saved. See [speaker attribution](SPEAKER_ATTRIBUTION.md)
+for the history ownership and recovery contract.
+
+The handoff authorizes saving available text, not a claim of complete
+speech recognition. `RecordingPostProcessingProvider` warns separately on
+the worker's `transcript-chunk-loss-detected` event. A native join failure
+or ten-minute abort can still end shutdown without that event; the handoff
+does not report those outcomes. `recording-start.test.tsx` exercises UI
+Stop with unavailable status IPC and a buffered final line, explicit no-save
+recovery retention, and a simulated chunk-loss warning with one insert.
 
 ## Saved capture choices
 

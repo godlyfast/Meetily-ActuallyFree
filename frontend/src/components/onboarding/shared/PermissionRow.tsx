@@ -4,23 +4,25 @@ import { CheckCircle2,  XCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import type { PermissionRowProps } from '@/types/onboarding';
+import { useI18n } from '@/i18n';
 
 export function PermissionRow({ icon, title, description, status, isPending = false, onAction }: PermissionRowProps) {
+  const { t } = useI18n();
   const isAuthorized = status === 'authorized';
   const isDenied = status === 'denied';
   const isChecking = isPending;
 
   const getButtonText = () => {
-    if (isChecking) return 'Checking...';
-    if (isDenied) return 'Open Settings';
-    return 'Enable';
+    if (isChecking) return t('onboarding.permissionChecking');
+    if (isDenied) return t('onboarding.permissionOpenSettings');
+    return t('onboarding.permissionEnable');
   };
 
   return (
     <div
       className={cn(
         'flex items-center justify-between rounded-2xl border px-6 py-5',
-        'transition-all duration-200',
+        'transition-colors duration-150',
         isAuthorized ? 'border-af-border-strong bg-af-panel-2' : isDenied ? 'border-af-danger/35 bg-af-danger/10' : 'bg-af-panel border-af-border'
       )}
     >
@@ -43,12 +45,12 @@ export function PermissionRow({ icon, title, description, status, isPending = fa
             {isAuthorized ? (
               <span className="text-af-success flex items-center gap-1">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                Access Granted
+                {t('onboarding.permissionAccessGranted')}
               </span>
             ) : isDenied ? (
               <span className="text-af-danger flex items-center gap-1">
                 <XCircle className="w-3.5 h-3.5" />
-                Access Denied - Please grant in System Settings
+                {t('onboarding.permissionAccessDenied')}
               </span>
             ) : (
               <span>{description}</span>

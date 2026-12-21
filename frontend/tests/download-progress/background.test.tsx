@@ -1,6 +1,8 @@
 import React from 'react';
 import { act, create, ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
+import { I18nProvider, LOCALE_STORAGE_KEY } from '../../src/i18n';
+import { installWindow } from '../i18n/window';
 
 const listeners = new Map<string, (event: { payload: any }) => void>();
 const pending = new Map<string, { resolve: () => void; reject: (error: unknown) => void }>();
@@ -51,7 +53,8 @@ function App({ page = 'home', panel = true }: { page?: string; panel?: boolean }
     </OptionalModelDownloadsProvider>
   );
 }
-const bars = () => root.root.findAllByProps({ role: 'progressbar' });
+// Count the rendered elements once, excluding Radix's forwarding components.
+const bars = () => root.root.findAll(node => node.type === 'div' && node.props.role === 'progressbar');
 const bar = (name: string) => bars().find(node => String(node.props['aria-label']).startsWith(name));
 async function emit(name: string, payload: any) {
   await act(async () => listeners.get(name)!({ payload }));
@@ -129,4 +132,67 @@ test('restored native Whisper progress appears after leaving the dedicated setup
   await emit('model-download-complete', { modelName: 'large-v3-turbo-q5_0' });
   expect(bars()).toHaveLength(0);
   expect(calls).not.toContain('api_save_post_call_transcript_config');
+});
+
+test('progress from a different model never repeats a completed download notification', async () => {
+  await act(async () => { root = create(<App />); });
+  const complete = () => emit('parakeet-model-download-complete', { modelName: 'model' });
+  await emit('parakeet-model-download-progress', { modelName: 'model', status: 'completed', progress: 100 });
+  await complete();
+  for (const progress of [0, 12, 19]) {
+    await emit('builtin-ai-download-progress', { model: 'qwen3.5:4b', status: 'downloading', progress });
+  }
+  expect(success).toHaveBeenCalledTimes(1);
+  await emit('parakeet-model-download-progress', { modelName: 'model', progress: 10 });
+  await complete();
+  expect(success).toHaveBeenCalledTimes(2);
+});
+
+test('download detail opens from its button, stays open across updates and closes on Escape', async () => {
+  await act(async () => { root = create(<App />); });
+  const progress = (progress: number) => emit('parakeet-model-download-progress', { modelName: 'model', progress });
+  await progress(21);
+  const toggle = root.root.findByType('button');
+  const panel = root.root.findByProps({ id: toggle.props['aria-controls'] });
+  expect(toggle.props['aria-expanded']).toBe(false);
+  expect(panel.props.hidden).toBe(true);
+  act(() => toggle.props.onClick());
+  await progress(43);
+  expect(toggle.props['aria-expanded']).toBe(true);
+  expect(panel.props.hidden).toBe(false);
+  const focus = mock(() => {});
+  act(() => toggle.parent!.props.onKeyDown({
+    key: 'Escape', stopPropagation() {}, currentTarget: { querySelector: () => ({ focus }) },
+  }));
+  expect(panel.props.hidden).toBe(true);
+  expect(focus).toHaveBeenCalledTimes(1);
+});
+
+test('switching language redraws stalled transfers and localizes later completion without restarting work', async () => {
+  const { values, notify } = installWindow();
+  whisperStatus = { Downloading: { progress: 37 } };
+  await act(async () => { root = create(<I18nProvider><App /></I18nProvider>); });
+  expect(bar('Whisper')!.props['aria-valuenow']).toBe(37);
+  await act(async () => current.startDownload('nemotron'));
+  await emit('diarization-download-progress', { file: 'nemotron3_diar_v3.onnx', percent: 99, status: 'verifying' });
+  await emit('parakeet-model-download-progress', { modelName: 'parakeet', progress: 21 });
+  await emit('builtin-ai-download-progress', { model: 'fixture:4b', progress: 15, status: 'downloading' });
+  expect(bar('Transcription Model (parakeet)')).toBeDefined();
+  const callsBefore = calls.slice();
+  const registrations = [...listeners.entries()];
+  values.set(LOCALE_STORAGE_KEY, 'zh-CN');
+  act(() => notify('zh-CN'));
+  expect([...listeners.entries()]).toEqual(registrations);
+  expect(calls).toEqual(callsBefore);
+  expect(bar('Whisper')!.props['aria-valuenow']).toBe(37);
+  expect(calls).not.toContain('whisper_download_model');
+  expect(bar('转写模型（parakeet）')!.props['aria-valuenow']).toBe(21);
+  expect(bar('摘要模型（fixture:4b）')!.props['aria-valuenow']).toBe(15);
+  expect(bar('Nemotron')!.props['aria-valuetext']).toContain('正在校验下载');
+  expect(current.jobs.nemotron.enabled).not.toBe(true);
+  expect(success).not.toHaveBeenCalled();
+  await act(async () => pending.get('download_diarization_models')!.resolve());
+  expect(success).toHaveBeenCalledWith('Nemotron 已启用', expect.objectContaining({ description: expect.stringContaining('下次录制') }));
+  expect(success).toHaveBeenCalledTimes(1);
+  expect(calls.filter(command => command === 'download_diarization_models')).toHaveLength(1);
 });

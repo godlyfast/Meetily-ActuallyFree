@@ -17,6 +17,7 @@ pub mod ffmpeg_mixer;  // NEW: FFmpeg-style adaptive audio mixer
 
 // New simplified audio system
 pub mod recording_state;
+pub mod capture_source;
 pub mod pipeline;
 pub mod stream;
 mod cpal_input;
@@ -48,6 +49,7 @@ pub mod transcription;
 
 // Shared utilities for import and retranscription
 pub(crate) mod common;
+mod batch;
 
 // Shared constants
 pub mod constants;

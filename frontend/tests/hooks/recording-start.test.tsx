@@ -13,16 +13,25 @@ const changes: string[] = [];
 const error = mock(noop);
 const message = mock(noop);
 const discard = mock(async (_folderPath: string) => {});
+const discardRecording = mock((_id?: string) => {});
+const reconcile = mock(async (_completion: unknown) => {});
+const canCompleteRecording = (id: string) => id !== 'wrong-take';
 const flush = mock(noop);
+const markedSaved = mock(noop);
+const statusRead = mock(async () => { throw new Error('fixture status IPC rejected'); });
 const saves: string[] = [];
-const transcriptsRef = { current: [] };
-const recover = async () => {};
+const savedText: string[][] = [];
+const transcriptsRef = { current: [] as { text: string; audio_start_time: number; audio_end_time: number }[] };
+const meetingsToday = mock(async () => 0);
+const completed = mock(async (_id: string, _metrics: unknown) => {});
+const pageView = mock(async () => {});
+let meetingSaveReady: Promise<void> | undefined;
+const scanForRecovery = mock(async () => {});
 const devices = { micDevice: null as string | null, systemDevice: null as string | null };
 let failStart = false;
 let rejectModel = false;
 let dropStartEvent = false;
 let startResponse: Promise<void> | undefined;
-let transcriptionReady: Promise<void> | undefined;
 let runtimeReady: Promise<void> | undefined;
 let modelReady: Promise<boolean>;
 let initialState: Promise<{ is_recording: boolean }>;
@@ -71,12 +80,12 @@ mock.module('@tauri-apps/api/core', () => ({
         return true;
       case 'discard_recording_folder': return discard(args.folderPath);
       case 'api_get_meetings': return [];
-      case 'get_transcription_status':
-        await transcriptionReady;
-        return { is_processing: false, chunks_in_queue: 0 };
+      case 'get_transcription_status': return statusRead();
       case 'api_save_transcript':
         saves.push(args.folderPath);
-        return { meeting_id: 'saved' };
+        savedText.push(args.transcripts.map((t: { text: string }) => t.text));
+        await meetingSaveReady;
+        return { meeting_id: `saved-${args.folderPath}` };
       case 'get_recording_state': {
         // Hold subsequent polls: the first live render must come from Start.
         const snapshot = initialState;
@@ -121,6 +130,7 @@ mock.module('sonner', () => ({ toast: Object.assign(() => {}, { error, message }
 mock.module('framer-motion', () => ({ AnimatePresence: childrenOnly, motion: { div: childrenOnly } }));
 mock.module('@tauri-apps/plugin-store', () => ({ Store: { load: async () => ({ get: noop }) } }));
 mock.module('@/contexts/PostCallJobsContext', () => ({ PostCallJobsProvider: childrenOnly }));
+mock.module('@/components/Sidebar/RetranscriptionQueue', () => ({ RetranscriptionQueue: () => null }));
 mock.module('@/contexts/ImportDialogContext', () => ({ useImportDialog: () => ({}) }));
 mock.module('@/contexts/WorkspaceContext', () => ({ useWorkspace: () => ({ groups: [], groupById: noop }) }));
 mock.module('@/lib/workspace-api', () => ({ announceChange: noop, onWorkspaceChange: () => noop, saveMeetingNotes: noop }));
@@ -129,9 +139,9 @@ mock.module('@/lib/summary-language-preferences', () => ({
 }));
 mock.module('@/hooks/usePermissionCheck', () => ({ usePermissionCheck: () => ({ hasMicrophone: true }) }));
 mock.module('@/hooks/useTranscriptRecovery', () => ({
-  useTranscriptRecovery: () => ({ recoverableMeetings: [], checkForRecoverableTranscripts: recover }),
+  useTranscriptRecovery: () => ({ recoverableMeetings: [], checkForRecoverableTranscripts: scanForRecovery }),
 }));
-mock.module('@/services/indexedDBService', () => ({ indexedDBService: { deleteOldMeetings: recover, deleteSavedMeetings: recover } }));
+mock.module('@/services/indexedDBService', () => ({ indexedDBService: { deleteOldMeetings: noop, deleteSavedMeetings: noop } }));
 mock.module('@/app/_components/SettingsModal', () => ({ SettingsModals: noop }));
 mock.module('@/components/TranscriptRecovery', () => ({ TranscriptRecovery: noop }));
 mock.module('@/components/PostCallHandoffCard', () => ({ PostCallHandoffCard: noop }));
@@ -154,15 +164,16 @@ mock.module('@/lib/meeting-actions', () => ({ deleteMeetings: noop, moveMeetings
 mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedDevices: devices, retireDeviceSwitches: noop }) }));
 mock.module('@/services/configService', () => ({ configService: { getTranscriptConfig: async () => null } }));
 mock.module('@/contexts/TranscriptContext', () => ({ useTranscripts: () => ({
-  clearTranscripts: noop, setMeetingTitle: noop, transcriptsRef, flushBuffer: flush, markMeetingAsSaved: noop,
+  clearTranscripts: noop, setMeetingTitle: noop, transcriptsRef, flushBuffer: flush, markMeetingAsSaved: markedSaved,
+  discardRecording, reconcileStoppedRecording: reconcile, canCompleteRecording,
 }) }));
 mock.module('@/lib/live-session', () => ({
   automaticTitle: (_at: Date, group: string | undefined) => group || 'fixture', beginLiveSession: noop, endLiveSession: noop,
   finalLiveTitle: () => 'fixture', readLiveNotes: noop, writeLiveTitle: noop,
 }));
 mock.module('@/lib/analytics', () => ({ default: {
-  trackButtonClick: noop, trackPageView: noop, trackBackendConnection: noop, trackTranscriptionError: noop,
-  trackTranscriptionSuccess: noop, getMeetingsCountToday: noop, trackMeetingCompleted: noop, updateMeetingCount: noop,
+  trackButtonClick: noop, trackPageView: pageView, trackBackendConnection: noop, trackTranscriptionError: noop,
+  trackTranscriptionSuccess: noop, getMeetingsCountToday: meetingsToday, trackMeetingCompleted: completed, updateMeetingCount: noop,
 } }));
 mock.module('@/hooks/usePendingGroup', () => ({ usePendingGroup: () => [null, noop] }));
 mock.module('@/hooks/usePlatform', () => ({ usePlatform: () => 'windows' }));
@@ -185,7 +196,9 @@ const { TrayRecordingStart } = await import('../../src/components/recording/Tray
 const { RecordingStateProvider, RecordingStatus, useRecordingState } = await import('../../src/contexts/RecordingStateContext');
 const { useAppAudio } = await import('../../src/hooks/useAppAudio');
 const { patchRecordingPreferences } = await import('../../src/lib/recording-preferences');
-const { automatedRecording } = await import('../../src/lib/meeting-automation');
+const { automatedRecording, endAutomatedRecording } = await import('../../src/lib/meeting-automation');
+const { listenForMeetings } = await import('../../src/lib/meeting-detection');
+const { defaultLabsPreferences, saveLabsPreferences } = await import('../../src/lib/labs');
 const { START_RECORDING_EVENT, launchRecording, prepareRecordingLaunch } = await import('../../src/lib/recording-launch');
 let choice: ReturnType<typeof useAppAudio>;
 let state: ReturnType<typeof useRecordingState>;
@@ -198,15 +211,15 @@ function ObserveState() {
   return null;
 }
 let root: ReactTestRenderer;
-const shell = (recorder: boolean, picker = false) => (
-  <RecordingStateProvider>
+const shell = (recorder: boolean, picker = false, startAllowed = true) => (
+  <RecordingStateProvider startAllowed={startAllowed} recoveryAllowed>
     <SidebarProvider>
       <RecordingPostProcessingProvider>
         <ObserveState />
         <Sidebar />
         {picker && <Picker />}
         {recorder && <Recorder />}
-        <TrayRecordingStart />
+        {startAllowed && <TrayRecordingStart navigate={router.push} />}
       </RecordingPostProcessingProvider>
     </SidebarProvider>
   </RecordingStateProvider>
@@ -227,9 +240,13 @@ const arrive = (href: string) => act(async () => {
 const nextRoute = () => router.push.mock.calls.at(-1)![0];
 // Drain the real stop hook's late-transcript, buffer and navigation waits
 // without sleeping or inventing any status transitions in the fixture.
-async function drainStop(run: () => void) {
+async function drainStop(run: () => void, hold?: (resume: () => void) => void, holdMs = 350) {
   const timeout = globalThis.setTimeout;
   globalThis.setTimeout = ((fn: () => void, ms: number) => {
+    if (ms === holdMs && hold) {
+      hold(fn);
+      return 0;
+    }
     if ([4000, 500, 350].includes(ms)) {
       queueMicrotask(fn);
       return 0;
@@ -247,6 +264,22 @@ const trayStart = () => act(async () => {
   emit('request-recording-start');
 });
 const call = { app: 'Fixture', process: 'fixture.exe' };
+function listenWithAutomation() {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  } });
+  saveLabsPreferences({ ...defaultLabsPreferences, meetingAutomation: true });
+  const dispose = listenForMeetings(router.push);
+  return () => {
+    dispose();
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  };
+}
 beforeEach(() => {
   setSystemTime(new Date('2026-12-15T15:00:00Z'));
   Object.defineProperty(globalThis, 'window', { configurable: true,
@@ -267,11 +300,22 @@ beforeEach(() => {
   error.mockClear();
   message.mockClear();
   flush.mockClear();
+  markedSaved.mockClear();
+  scanForRecovery.mockClear();
+  statusRead.mockClear();
+  savedText.length = 0;
+  transcriptsRef.current = [];
+  meetingSaveReady = undefined;
+  meetingsToday.mockClear();
+  completed.mockClear();
+  pageView.mockClear();
   discard.mockClear();
+  discardRecording.mockClear();
+  reconcile.mockClear();
   failStart = false;
   rejectModel = false;
   dropStartEvent = false;
-  startResponse = transcriptionReady = runtimeReady = undefined;
+  startResponse = runtimeReady = undefined;
   trayRequest = false;
   trayResponse = undefined;
   stopCalls = 0;
@@ -324,6 +368,57 @@ test('a short discard returns to the dashboard and allows same-page tray retry',
   await trayStart();
   expect({ dashboard, attempts: starts.length }).toEqual({ dashboard: true, attempts: 2 });
   expect(state.isRecording).toBe(true);
+});
+
+test('Stop reconciles the exact native take before its SQLite snapshot, including after missed Start', async () => {
+  await mount();
+  dropStartEvent = true;
+  await click('Start recording');
+  await click('Mute microphone');
+  await act(async () => emit('recording-started', {
+    recording_id: 'one', is_microphone_muted: false, is_system_audio_muted: false,
+  }));
+  expect(state.recordingId).toBe('one');
+  expect(state.isMicrophoneMuted).toBe(true);
+  await act(async () => emit('recording-stop-complete', {
+    call_api: true, recording_id: 'wrong-take', folder_path: 'other', transcript_count: 0,
+  }));
+  expect(session.has('last_recording_folder_path')).toBe(false);
+  expect(discardRecording).not.toHaveBeenCalled();
+  expect(session.has('recording_started_at')).toBe(true);
+  setSystemTime(Date.now() + 20_000);
+  const completion = { recording_id: 'one', call_api: true, transcript_count: 1 };
+  reconcile.mockImplementationOnce(async () => {
+    await Promise.resolve();
+    transcriptsRef.current.push({ text: 'from native history', audio_start_time: 0, audio_end_time: 2 });
+  });
+  await drainStop(() => {
+    emit('recording-stopped', completion);
+    emit('recording-stop-complete', completion);
+  });
+  expect(reconcile).toHaveBeenCalledWith(completion);
+  expect(markedSaved).toHaveBeenCalledWith('one');
+  expect(savedText).toEqual([['from native history']]);
+  expect(state.recordingId).toBeNull();
+  await act(async () => {
+    emit('recording-started', { recording_id: 'one' });
+    emit('recording-stopped', completion);
+    emit('recording-stop-complete', completion);
+  });
+  expect(state.canStart).toBe(true);
+  expect(reconcile).toHaveBeenCalledTimes(1);
+  await click('Start recording');
+  await act(async () => emit('recording-started', { recording_id: 'two' }));
+  await act(async () => emit('recording-stopped', { recording_id: 'one' }));
+  expect(state.recordingId).toBe('two');
+  expect(state.isRecording).toBe(true);
+  setSystemTime(Date.now() + 1000);
+  await drainStop(() => {
+    emit('recording-stopped', { recording_id: 'two' });
+    emit('recording-stop-complete', { ...completion, recording_id: 'two' });
+  });
+  expect(discardRecording).toHaveBeenCalledWith('two');
+  expect(savedText).toHaveLength(1);
 });
 
 test('cleanup of a discarded take cannot swallow a fast retry and its Stop', async () => {
@@ -429,26 +524,128 @@ test('a mount read recovering a live native session invalidates a concurrent Sta
   expect(button('Stop recording').disabled).toBe(false);
 });
 
+test('pending devices allow manual Stop of a restored session, then transcript recovery but no new Start', async () => {
+  initialState = Promise.resolve({ is_recording: true });
+  session.set('recording_started_at', String(Date.now() - 2000));
+  await act(async () => { root = create(shell(true, false, false)); });
+  expect(button('Stop recording').disabled).toBe(false);
+  expect(state.canRecoverTranscripts).toBe(false);
+  await click('Stop recording');
+  expect(stopCalls).toBe(1);
+  expect(state.status).toBe(RecordingStatus.IDLE);
+  expect(state.canRecoverTranscripts).toBe(true);
+  expect(button('Start recording').disabled).toBe(true);
+  await directStart();
+  await act(async () => root.update(shell(true)));
+  expect(starts).toHaveLength(0);
+  expect(button('Start recording').disabled).toBe(false);
+  await click('Start recording');
+  expect(starts).toHaveLength(1);
+  expect(automatedRecording()).toBeNull();
+});
+
+test('transcript recovery waits through Stop and final drain even when Start stays disabled', async () => {
+  initialState = Promise.resolve({ is_recording: true });
+  session.set('recording_started_at', String(Date.now() - 20_000));
+  await act(async () => { root = create(shell(true, false, false)); });
+  // The real recovery hook separately verifies native idle on a cold mount.
+  scanForRecovery.mockClear();
+  await act(async () => emit('recording-stopped'));
+  expect(state.isRecording).toBe(false);
+  expect(state.status).toBe(RecordingStatus.STOPPING);
+  expect(state.canRecoverTranscripts).toBe(false);
+  let resume!: () => void;
+  await drainStop(() => emit('recording-stop-complete', { call_api: true }), fn => { resume = fn; }, 4000);
+  expect(state.status).toBe(RecordingStatus.PROCESSING_TRANSCRIPTS);
+  expect(state.canRecoverTranscripts).toBe(false);
+  expect(scanForRecovery).not.toHaveBeenCalled();
+  await drainStop(resume);
+  expect(state.status).toBe(RecordingStatus.IDLE);
+  expect(state.canStart).toBe(false);
+  expect(state.canRecoverTranscripts).toBe(true);
+  expect(scanForRecovery).toHaveBeenCalledTimes(1);
+});
+
+test('an active or paused snapshot vetoes recovery and Start even if the lifecycle still reads idle', async () => {
+  initialState = Promise.resolve({ is_recording: false, is_active: true });
+  await mount();
+  expect(state.status).toBe(RecordingStatus.IDLE);
+  expect(state.canRecoverTranscripts).toBe(false);
+  expect(state.claimStart()).toBeNull();
+  await act(async () => emit('recording-paused'));
+  expect(state.isActive).toBe(false);
+  expect(state.canRecoverTranscripts).toBe(false);
+  expect(state.claimStart()).toBeNull();
+});
+
 test('a rejected native model preflight cannot run a delayed Stop over the retry', async () => {
   await mount();
-  let finish!: () => void;
-  transcriptionReady = new Promise(resolve => { finish = resolve; });
   rejectModel = true;
   await click('Start recording');
   expect(error).toHaveBeenCalledWith('', { description: validationError.userMessage, duration: 5000 });
   expect(state.status).toBe(RecordingStatus.ERROR);
+  expect(state.canRecoverTranscripts).toBe(true);
   rejectModel = false;
   await trayStart();
   expect(state.status).toBe(RecordingStatus.RECORDING);
   await drainStop(() => {
     // Tauri may deliver a validation toast even later than its IPC rejection.
     emit('transcription-error', validationError);
-    finish();
   });
   expect({ status: state.status, flushed: flush.mock.calls.length }).toEqual({
     status: RecordingStatus.RECORDING, flushed: 0,
   });
   expect(starts).toHaveLength(2);
+});
+
+test('UI Stop saves the flushed tail once even when status IPC is unavailable', async () => {
+  await mount();
+  await click('Start recording');
+  setSystemTime(Date.now() + 20_000);
+  flush.mockImplementationOnce(() => {
+    transcriptsRef.current.push({ text: 'last line', audio_start_time: 17, audio_end_time: 19 });
+  });
+  await drainStop(() => button('Stop recording').onClick());
+  expect(stopCalls).toBe(1);
+  expect({ saves, status: state.status, canStart: state.canStart }).toEqual({
+    saves: ['fixture-folder'], status: RecordingStatus.IDLE, canStart: true,
+  });
+  expect(savedText).toEqual([['last line']]);
+  expect(markedSaved).toHaveBeenCalledTimes(1);
+  expect(statusRead).not.toHaveBeenCalled();
+  expect(events.has('transcription-complete')).toBe(false);
+  expect(nextRoute()).toBe('/meeting-details?id=saved-fixture-folder&source=recording');
+});
+
+test('a no-save stop leaves recovery unmarked and does not insert a meeting', async () => {
+  await mount();
+  await click('Start recording');
+  setSystemTime(Date.now() + 20_000);
+  session.set('indexeddb_current_meeting_id', 'pending');
+  await drainStop(() => {
+    emit('recording-stopped');
+    emit('recording-stop-complete', { call_api: false });
+  });
+  expect(saves).toEqual([]);
+  expect(markedSaved).not.toHaveBeenCalled();
+  expect(session.get('indexeddb_current_meeting_id')).toBe('pending');
+  expect(router.push).not.toHaveBeenCalled();
+});
+
+test('reported native chunk loss warns without discarding the available transcript', async () => {
+  await mount();
+  await click('Start recording');
+  setSystemTime(Date.now() + 20_000);
+  transcriptsRef.current = [{ text: 'available', audio_start_time: 0, audio_end_time: 5 }];
+  await drainStop(() => {
+    emit('transcript-chunk-loss-detected', { chunks_queued: 2, chunks_completed: 1, chunks_lost: 1 });
+    nativeStop();
+  });
+  expect(error).toHaveBeenCalledWith('The transcript may be incomplete', {
+    description: 'Some speech could not be processed. Review the recording if audio is available.',
+    duration: 10000,
+  });
+  expect(savedText).toEqual([['available']]);
 });
 
 test('native fatal Stop still reports the error and finalizes exactly once', async () => {
@@ -462,7 +659,81 @@ test('native fatal Stop still reports the error and finalizes exactly once', asy
   expect(error).toHaveBeenCalledWith('fixture capture failed', { duration: 10000 });
   expect(flush).toHaveBeenCalledTimes(1);
   expect(saves).toEqual(['fixture-folder']);
-  expect(nextRoute()).toBe('/meeting-details?id=saved&source=recording');
+  expect(nextRoute()).toBe('/meeting-details?id=saved-fixture-folder&source=recording');
+});
+
+for (const reject of [false, true]) {
+  test(`second Stop saves while first analytics is pending, then ${reject ? 'rejects' : 'resolves'}`, async () => {
+    await mount();
+    let settle!: () => void;
+    meetingsToday.mockImplementationOnce(() => new Promise<number>((resolve, fail) => {
+      settle = () => reject ? fail(new Error('fixture analytics')) : resolve(3);
+    }));
+    await click('Start recording');
+    setSystemTime(Date.now() + 20_000);
+    transcriptsRef.current = [{ text: 'first take', audio_start_time: 0, audio_end_time: 15 }];
+    let commit!: () => void;
+    meetingSaveReady = new Promise(resolve => { commit = resolve; });
+    await drainStop(() => nativeStop('one'));
+    expect(state.status).toBe(RecordingStatus.SAVING);
+    expect(state.canStart).toBe(false);
+    expect(state.canRecoverTranscripts).toBe(false);
+    expect(meetingsToday).not.toHaveBeenCalled();
+    let navigate!: () => void;
+    await drainStop(commit, fn => { navigate = fn; });
+    expect(state.status).toBe(RecordingStatus.COMPLETED);
+    expect(state.canStart).toBe(false);
+    expect(state.canRecoverTranscripts).toBe(false);
+    if (reject) pageView.mockRejectedValueOnce(new Error('fixture page view'));
+    // Without a folder key only the in-progress guard can reject this replay.
+    await act(async () => emit('recording-stop-complete', { call_api: true }));
+    expect(state.status).toBe(RecordingStatus.COMPLETED);
+    await act(async () => navigate());
+    expect(state.canStart).toBe(true);
+    expect(state.canRecoverTranscripts).toBe(true);
+    expect(meetingsToday).toHaveBeenCalledTimes(1);
+    await arrive(nextRoute());
+    await arrive('/');
+    await click('Start recording');
+    expect(starts).toHaveLength(2);
+    setSystemTime(Date.now() + 20_000);
+    transcriptsRef.current = [{ text: 'second', audio_start_time: 0, audio_end_time: 12 }];
+    await act(async () => emit('recording-stop-complete', { folder_path: 'one', call_api: true }));
+    expect(state.status).toBe(RecordingStatus.RECORDING);
+    expect(session.has('last_recording_folder_path')).toBe(false);
+    await drainStop(() => {
+      nativeStop('two');
+      emit('recording-stop-complete', { folder_path: 'two', call_api: true });
+    });
+    const beforeRelease = { status: state.status, canStart: state.canStart, saves: [...saves] };
+    await act(async () => settle());
+    const expected = { status: RecordingStatus.IDLE, canStart: true, saves: ['one', 'two'] };
+    expect([beforeRelease, { status: state.status, canStart: state.canStart, saves }]).toEqual([expected, expected]);
+    expect(nextRoute()).toBe('/meeting-details?id=saved-two&source=recording');
+    expect(flush).toHaveBeenCalledTimes(2);
+    expect(error).not.toHaveBeenCalled();
+    const first: [string, unknown] = ['saved-one', { duration_seconds: 15, transcript_segments: 1, transcript_word_count: 2,
+      words_per_minute: 8, meetings_today: 3 }];
+    const second: [string, unknown] = ['saved-two', { duration_seconds: 12, transcript_segments: 1, transcript_word_count: 1,
+      words_per_minute: 5, meetings_today: 0 }];
+    expect(completed.mock.calls).toEqual(reject ? [second] : [first, second]);
+  });
+}
+
+test('a stalled analytics store retains at most one waiting completion without limiting saves', async () => {
+  await mount();
+  let release!: () => void;
+  meetingsToday.mockImplementationOnce(() => new Promise<number>(resolve => { release = () => resolve(0); }));
+  for (const folder of ['a', 'b', 'c']) {
+    await click('Start recording');
+    setSystemTime(Date.now() + 20_000);
+    await drainStop(() => nativeStop(folder));
+    expect(state.canStart).toBe(true);
+  }
+  expect(saves).toEqual(['a', 'b', 'c']);
+  expect(meetingsToday).toHaveBeenCalledTimes(1);
+  await act(async () => release());
+  expect(completed.mock.calls.map(([id]) => id)).toEqual(['saved-a', 'saved-b']);
 });
 
 test('tray start locks both idle lanes during model load and preserves output mute from the start event', async () => {
@@ -522,6 +793,99 @@ test('navigating elsewhere cancels an unconsumed tray handoff before a later vis
   await act(async () => root.update(shell(false)));
   await arrive(abandoned);
   expect(starts).toHaveLength(0);
+});
+
+test('one active meeting starts and saves once; a manual retry stays under user control', async () => {
+  await mount();
+  const dispose = listenWithAutomation();
+  try {
+    const detected = { ...call, active_media: true, notify: true };
+    initialState = Promise.resolve({ is_recording: false });
+    await act(async () => {
+      emit('meeting-detected', detected);
+      emit('meeting-detected', detected);
+    });
+    expect(starts).toHaveLength(1);
+    expect(automatedRecording()).toEqual(call);
+    setSystemTime(Date.now() + 65_000);
+    initialState = Promise.resolve({ is_recording: true });
+    await drainStop(() => emit('meeting-ended', call));
+    expect(stopCalls).toBe(1);
+    expect(saves).toEqual(['fixture-folder']);
+    expect(automatedRecording()).toBeNull();
+    await click('Start recording');
+    await act(async () => emit('meeting-ended', call));
+    expect(starts).toHaveLength(2);
+    expect(stopCalls).toBe(1);
+    expect(state.isRecording).toBe(true);
+  } finally {
+    dispose();
+  }
+});
+
+test('releasing automatic Stop while routing to the recorder keeps the recording running', async () => {
+  await mount();
+  const dispose = listenWithAutomation();
+  try {
+    await autoStart();
+    await arrive('/settings');
+    initialState = Promise.resolve({ is_recording: true });
+    await act(async () => emit('meeting-ended', call));
+    expect(nextRoute()).toBe('/');
+    endAutomatedRecording();
+    await arrive('/');
+    expect(stopCalls).toBe(0);
+    expect(state.isRecording).toBe(true);
+  } finally {
+    dispose();
+  }
+});
+
+test('an automatic Stop survives a route change before the recorder can listen', async () => {
+  window.location.pathname = '/settings';
+  await act(async () => { root = create(shell(false)); });
+  const dispose = listenWithAutomation();
+  try {
+    initialState = Promise.resolve({ is_recording: false });
+    await act(async () => emit('meeting-detected', { ...call, active_media: true, notify: false }));
+    await arrive(nextRoute());
+    expect(automatedRecording()).toEqual(call);
+    await arrive('/settings');
+    setSystemTime(Date.now() + 65_000);
+    initialState = Promise.resolve({ is_recording: true });
+    // The URL can change before React mounts the recording card.
+    window.location.pathname = '/';
+    await act(async () => emit('meeting-ended', call));
+    expect(stopCalls).toBe(0);
+    await drainStop(() => root.update(shell(true)));
+    expect(stopCalls).toBe(1);
+    expect(saves).toEqual(['fixture-folder']);
+    expect(automatedRecording()).toBeNull();
+  } finally {
+    dispose();
+  }
+});
+
+test('a late native Start cannot reclaim automation after the user switched it off', async () => {
+  await mount();
+  const dispose = listenWithAutomation();
+  try {
+    const response = Promise.withResolvers<void>();
+    dropStartEvent = true;
+    startResponse = response.promise;
+    initialState = Promise.resolve({ is_recording: false });
+    await act(async () => emit('meeting-detected', { ...call, active_media: true, notify: false }));
+    expect(starts).toHaveLength(1);
+    expect(automatedRecording()).toBeNull();
+    saveLabsPreferences(defaultLabsPreferences);
+    saveLabsPreferences({ ...defaultLabsPreferences, meetingAutomation: true });
+    await act(async () => response.resolve());
+    expect(state.isRecording).toBe(true);
+    expect(automatedRecording()).toBeNull();
+    expect(button('Stop recording').disabled).toBe(false);
+  } finally {
+    dispose();
+  }
 });
 
 test('a detected call that expires before arrival cannot launch as an unowned user recording', async () => {

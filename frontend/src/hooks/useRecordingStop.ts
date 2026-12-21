@@ -1,14 +1,14 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { storageService } from '@/services/storageService';
-import { transcriptService } from '@/services/transcriptService';
+import type { RecordingCompletion } from '@/services/recordingService';
 import Analytics from '@/lib/analytics';
+import type { Transcript } from '@/types';
 import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
@@ -20,12 +20,71 @@ import { endAutomatedRecording } from '@/lib/meeting-automation';
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
 interface UseRecordingStopReturn {
-  handleRecordingStop: (callApi: boolean) => Promise<void>;
+  handleRecordingStop: (callApi: boolean, completion?: RecordingCompletion) => Promise<void>;
   isStopping: boolean;
   isProcessingTranscript: boolean;
   isSavingTranscript: boolean;
   summaryStatus: SummaryStatus;
   setIsStopping: (value: boolean) => void;
+}
+
+// Store IPC isn't cancellable. Serialize its read/modify/write cycle and keep
+// only one waiting snapshot if it stalls, never a chain of pending promises.
+function stopAnalyticsQueue() {
+  let running = false;
+  let waiting: (() => Promise<void>) | undefined;
+  return async function enqueue(task: () => Promise<void>) {
+    if (running) {
+      waiting ??= task;
+      return;
+    }
+    running = true;
+    for (;;) {
+      try {
+        await task();
+      } catch (error) {
+        console.warn('Failed to track recording analytics:', error);
+      }
+      if (!waiting) break;
+      task = waiting;
+      waiting = undefined;
+    }
+    running = false;
+  };
+}
+
+const trackCompletion = stopAnalyticsQueue();
+const trackInteraction = stopAnalyticsQueue();
+
+// Only scalar metrics cross the async boundary, never the live transcript ref
+// or a callback that can change recording/UI state.
+function recordCompletion(meetingId: string, transcripts: Transcript[]) {
+  const last = transcripts[transcripts.length - 1];
+  const duration = transcripts[0]?.audio_start_time !== undefined
+    ? last.audio_end_time || last.audio_start_time || 0 : 0;
+  const words = transcripts.reduce((sum, t) => sum + t.text.split(/\s+/).length, 0);
+  const metrics = {
+    duration_seconds: duration,
+    transcript_segments: transcripts.length,
+    transcript_word_count: words,
+    words_per_minute: duration > 0 ? words / (duration / 60) : 0,
+  };
+  void trackCompletion(async () => {
+    const meetingsToday = await Analytics.getMeetingsCountToday();
+    await Analytics.trackMeetingCompleted(meetingId, { ...metrics, meetings_today: meetingsToday });
+    await Analytics.updateMeetingCount();
+
+    const { Store } = await import('@tauri-apps/plugin-store');
+    const store = await Store.load('analytics.json');
+    if (await store.get<number>('total_meetings') === 1) {
+      const daysSinceInstall = await Analytics.calculateDaysSince('first_launch_date');
+      await Analytics.track('user_activated', {
+        meetings_count: '1',
+        days_since_install: daysSinceInstall?.toString() || 'null',
+        first_meeting_duration_seconds: duration.toString(),
+      });
+    }
+  });
 }
 
 // A failed initial insert must never retry over a possibly edited meeting.
@@ -73,10 +132,9 @@ function offerCallNotes(notes: LiveNotes, meetingId?: string) {
 
 /**
  * Custom hook for managing recording stop lifecycle.
- * Handles the complex stop sequence: transcription wait → buffer flush → SQLite save → navigation.
+ * Handles native Stop handoff → buffer flush → SQLite save → navigation.
  *
  * Features:
- * - Transcription completion polling (60s max, 500ms interval)
  * - Transcript buffer flush coordination
  * - SQLite meeting save with folder_path from sessionStorage
  * - Comprehensive analytics tracking (duration, word count, activation)
@@ -99,6 +157,8 @@ export function useRecordingStop(): UseRecordingStopReturn {
     transcriptsRef,
     flushBuffer,
     clearTranscripts,
+    reconcileStoppedRecording,
+    discardRecording,
     meetingTitle,
     markMeetingAsSaved,
   } = useTranscripts();
@@ -117,7 +177,7 @@ export function useRecordingStop(): UseRecordingStopReturn {
   const stopInProgressRef = useRef(false);
 
   // Main recording stop handler
-  const handleRecordingStop = useCallback(async (isCallApi: boolean) => {
+  const handleRecordingStop = useCallback(async (isCallApi: boolean, completion?: RecordingCompletion) => {
     // Guard: prevent duplicate/concurrent stop calls
     if (stopInProgressRef.current) {
       return;
@@ -145,7 +205,8 @@ export function useRecordingStop(): UseRecordingStopReturn {
     if (elapsedSecs > 0 && elapsedSecs < MIN_MEETING_SECS) {
       console.log(`Recording too short (${elapsedSecs.toFixed(1)}s) — discarding`);
       setIsMeetingActive(false);
-      clearTranscripts();
+      clearTranscripts(completion?.recording_id);
+      discardRecording(completion?.recording_id);
       endLiveSession();
       try {
         // Stop-complete supplies the folder atomically. Never read a later
@@ -165,7 +226,7 @@ export function useRecordingStop(): UseRecordingStopReturn {
         description: `That take was under ${MIN_MEETING_SECS} seconds, so nothing was saved.`,
         duration: 5000,
       });
-      Analytics.trackButtonClick('recording_discarded_too_short', 'home_page');
+      void trackInteraction(() => Analytics.trackButtonClick('recording_discarded_too_short', 'home_page'));
       stopInProgressRef.current = false;
       setStatus(RecordingStatus.IDLE);
       return;
@@ -181,71 +242,14 @@ export function useRecordingStop(): UseRecordingStopReturn {
         current_transcript_count: transcriptsRef.current.length
       });
 
-      // Note: stop_recording is already called by RecordingControls.stopRecordingAction
-      // This function only handles post-stop processing (transcription wait, API call, navigation)
-      console.log('Recording already stopped by RecordingControls, processing transcription...');
-
-      // Wait for transcription to complete
-      setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
-      console.log('Waiting for transcription to complete...');
-
-      const MAX_WAIT_TIME = 60000; // 60 seconds maximum wait (increased for longer processing)
-      const POLL_INTERVAL = 500; // Check every 500ms
-      let elapsedTime = 0;
-      let transcriptionComplete = false;
-
-      // Listen for transcription-complete event
-      const unlistenComplete = await listen('transcription-complete', () => {
-        console.log('Received transcription-complete event');
-        transcriptionComplete = true;
-      });
-
-      // Poll for transcription status
-      while (elapsedTime < MAX_WAIT_TIME && !transcriptionComplete) {
-        try {
-          const status = await transcriptService.getTranscriptionStatus();
-          console.log('Transcription status:', status);
-
-          // Check if transcription is complete
-          if (!status.is_processing && status.chunks_in_queue === 0) {
-            console.log('Transcription complete - no active processing and no chunks in queue');
-            transcriptionComplete = true;
-            break;
-          }
-
-          // If no activity for more than 8 seconds and no chunks in queue, consider it done (increased from 5s to 8s)
-          if (status.last_activity_ms > 8000 && status.chunks_in_queue === 0) {
-            console.log('Transcription likely complete - no recent activity and empty queue');
-            transcriptionComplete = true;
-            break;
-          }
-
-          // Update user with current status
-          if (status.chunks_in_queue > 0) {
-            console.log(`Processing ${status.chunks_in_queue} remaining audio chunks...`);
-            setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, `Processing ${status.chunks_in_queue} remaining chunks...`);
-          }
-
-          // Wait before next check
-          await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL));
-          elapsedTime += POLL_INTERVAL;
-        } catch (error) {
-          console.error('Error checking transcription status:', error);
-          break;
+      // Native Stop counts emitted turns after the worker drain. Older
+      // completions lack that count, so retain their event-delivery grace.
+      if (isCallApi) {
+        setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcript updates...');
+        if (!completion?.recording_id || completion.transcript_count == null) {
+          await new Promise(resolve => setTimeout(resolve, 4000));
         }
-      }
-
-      // Clean up listener
-      console.log('🧹 CLEANUP: Cleaning up transcription-complete listener');
-      unlistenComplete();
-
-      if (!transcriptionComplete && elapsedTime >= MAX_WAIT_TIME) {
-        console.warn('⏰ Transcription wait timeout reached after', elapsedTime, 'ms');
-      } else {
-        console.log('✅ Transcription completed after', elapsedTime, 'ms');
-        // Wait longer for any late transcript segments (increased from 1s to 4s)
-        console.log('⏳ Waiting for late transcript segments...');
-        await new Promise(resolve => setTimeout(resolve, 4000));
+        if (completion?.recording_id) await reconcileStoppedRecording(completion);
       }
 
       // Final buffer flush: process ALL remaining transcripts regardless of timing
@@ -264,20 +268,11 @@ export function useRecordingStop(): UseRecordingStopReturn {
         final_transcript_count: transcriptsRef.current.length
       });
 
-      // NOTE: Status remains PROCESSING_TRANSCRIPTS until we start saving
-
-      // Wait a bit more to ensure all transcript state updates have been processed
-      console.log('Waiting for transcript state updates to complete...');
-      await new Promise(resolve => setTimeout(resolve, 500));
-
-      // Save to SQLite
-      // NOTE: enabled to save COMPLETE transcripts after frontend receives all updates
-      // This ensures user sees all transcripts streaming in before database save
-      if (isCallApi && transcriptionComplete == true) {
-
+      if (isCallApi) {
         setStatus(RecordingStatus.SAVING, 'Saving meeting to database...');
 
-        // Get fresh transcript state (ALL transcripts including late ones)
+        // The flush updates the ref synchronously. Yielding here would let a
+        // final fragment enter the buffer between the flush and the snapshot.
         const freshTranscripts = [...transcriptsRef.current];
 
         // Get folder_path and meeting_name from the atomic completion payload.
@@ -290,7 +285,7 @@ export function useRecordingStop(): UseRecordingStopReturn {
         // gains its end time ("2:30–3:15 PM").
         const meetingName = finalLiveTitle(savedMeetingName || meetingTitle || 'New Meeting', new Date(stopStartTime));
 
-        console.log('💾 Saving COMPLETE transcripts to database...', {
+        console.log('💾 Saving buffered transcripts to database...', {
           transcript_count: freshTranscripts.length,
           meeting_name: meetingName,
           folder_path: folderPath,
@@ -363,12 +358,12 @@ export function useRecordingStop(): UseRecordingStopReturn {
             }
           }
 
-          console.log('✅ Successfully saved COMPLETE meeting with ID:', meetingId);
+          console.log('✅ Successfully saved meeting with ID:', meetingId);
           console.log('   Transcripts:', freshTranscripts.length);
           console.log('   folder_path:', folderPath);
 
           // Mark meeting as saved in IndexedDB (for recovery system)
-          await markMeetingAsSaved();
+          await markMeetingAsSaved(completion?.recording_id);
 
           const labeled = freshTranscripts.filter((t) => !!t.speaker?.trim()).length;
           const labelRatio =
@@ -379,8 +374,6 @@ export function useRecordingStop(): UseRecordingStopReturn {
           // Clean up session storage
           sessionStorage.removeItem('last_recording_folder_path');
           sessionStorage.removeItem('last_recording_meeting_name');
-          // Clean up IndexedDB meeting ID (redundant with markMeetingAsSaved cleanup, but ensures cleanup)
-          sessionStorage.removeItem('indexeddb_current_meeting_id');
 
           // Refetch meetings and set current meeting
           await refetchMeetings();
@@ -402,64 +395,18 @@ export function useRecordingStop(): UseRecordingStopReturn {
           // Mark as completed
           setStatus(RecordingStatus.COMPLETED);
 
-          setTimeout(() => {
-            router.push(`/meeting-details?id=${meetingId}&source=recording`);
-            clearTranscripts()
-            Analytics.trackPageView('meeting_details');
-
-            // Reset to IDLE after navigation
-            setStatus(RecordingStatus.IDLE);
-          }, 350);
-          // Track meeting completion analytics
           try {
-            // Calculate meeting duration from transcript timestamps
-            let durationSeconds = 0;
-            if (freshTranscripts.length > 0 && freshTranscripts[0].audio_start_time !== undefined) {
-              // Use audio_end_time of last transcript if available
-              const lastTranscript = freshTranscripts[freshTranscripts.length - 1];
-              durationSeconds = lastTranscript.audio_end_time || lastTranscript.audio_start_time || 0;
-            }
-
-            // Calculate word count
-            const transcriptWordCount = freshTranscripts
-              .map(t => t.text.split(/\s+/).length)
-              .reduce((a, b) => a + b, 0);
-
-            // Calculate words per minute
-            const wordsPerMinute = durationSeconds > 0 ? transcriptWordCount / (durationSeconds / 60) : 0;
-
-            // Get meetings count today
-            const meetingsToday = await Analytics.getMeetingsCountToday();
-
-            // Track meeting completed
-            await Analytics.trackMeetingCompleted(meetingId, {
-              duration_seconds: durationSeconds,
-              transcript_segments: freshTranscripts.length,
-              transcript_word_count: transcriptWordCount,
-              words_per_minute: wordsPerMinute,
-              meetings_today: meetingsToday
-            });
-
-            // Update meeting count in analytics.json
-            await Analytics.updateMeetingCount();
-
-            // Check for activation (first meeting)
-            const { Store } = await import('@tauri-apps/plugin-store');
-            const store = await Store.load('analytics.json');
-            const totalMeetings = await store.get<number>('total_meetings');
-
-            if (totalMeetings === 1) {
-              const daysSinceInstall = await Analytics.calculateDaysSince('first_launch_date');
-              await Analytics.track('user_activated', {
-                meetings_count: '1',
-                days_since_install: daysSinceInstall?.toString() || 'null',
-                first_meeting_duration_seconds: durationSeconds.toString()
-              });
-            }
-          } catch (analyticsError) {
-            console.error('Failed to track meeting completion analytics:', analyticsError);
-            // Don't block user flow on analytics errors
+            recordCompletion(meetingId, freshTranscripts);
+          } catch (error) {
+            console.warn('Could not prepare recording metrics:', error);
           }
+
+          // Keep duplicate completions out through navigation. No pending
+          // analytics callback owns the guard or can clear a later take.
+          await new Promise(resolve => setTimeout(resolve, 350));
+          router.push(`/meeting-details?id=${meetingId}&source=recording`);
+          clearTranscripts(completion?.recording_id);
+          void trackInteraction(() => Analytics.trackPageView('meeting_details'));
 
         } catch (saveError) {
           if (!meetingCommitted && liveNotes) offerCallNotes(liveNotes);
@@ -470,24 +417,25 @@ export function useRecordingStop(): UseRecordingStopReturn {
           });
           throw saveError;
         }
-      } else {
-        // No save needed, go back to IDLE
-        setStatus(RecordingStatus.IDLE);
       }
 
       setIsMeetingActive(false);
     } catch (error) {
       console.error('Error in handleRecordingStop:', error);
       setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Unknown error');
+      return;
     } finally {
       // Always reset the guard flag when done
       stopInProgressRef.current = false;
     }
+    setStatus(RecordingStatus.IDLE);
   }, [
     setStatus,
     transcriptsRef,
     flushBuffer,
     clearTranscripts,
+    reconcileStoppedRecording,
+    discardRecording,
     meetingTitle,
     markMeetingAsSaved,
     refetchMeetings,

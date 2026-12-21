@@ -6,7 +6,7 @@ branch. The attachment is a roadmap and historical inventory, not an
 implementation specification or proof that a feature is present in a release.
 The current branch already has per-app capture, live/post-call speaker editing,
 VAD silence rejection, some Whisper repetition guards, a local-user voiceprint,
-recording-relative transcript turn times, and process-based meeting prompts.
+recording-relative transcript turn times, and on-device meeting prompts.
 
 ## Where each feature lives in the app
 
@@ -35,33 +35,15 @@ used:
 
 ## Feature 1: meeting automation
 
-`meeting_detection.rs` now includes packaged Teams microphone/camera leases and
-Windows browser meeting window titles alongside the existing process and
-NonPackaged lease checks. Blocking scans run in `spawn_blocking`, and a monitor
-generation prevents duplicate loops after settings changes. The detector emits
-`meeting-detected` with `active_media` and `meeting-ended` after 45 seconds of
-missing signals. Labs auto-start acts only on an active Windows media lease;
-process-only detection still prompts. The frontend stores ownership only after
-a successful start and runs the usual stop/save workflow only for an owned
-recording. Enabling Labs meeting automation also enables the existing Detection
-monitor; switching Labs off leaves ordinary detection prompts available.
+See [Windows meeting detection](WINDOWS_MEETING_DETECTION.md) for #76, event
+ownership, tests and qualification limits. The Windows detector requires a
+live microphone session for prompts and automatic Start. A matching desktop
+playback session can keep an existing call open on mute. macOS and Linux keep
+their process-only prompts. Per-app capture remains a separate user choice.
 
-Windows [#76](https://github.com/TylerBuza/Meetily-ActuallyFree/issues/76):
-the ignore list applies to active mic/camera holders as well as running processes.
-For example, add `lghub` to Ignored apps if G HUB holds the microphone continuously.
-If Windows then reports no eligible holders, a running Teams can prompt, but
-cannot auto-start recording. If Windows explicitly reports Teams holding the
-device, automation can act. An unrelated, non-ignored holder still suppresses
-process-only prompts. The native regression uses synthetic process/lease
-snapshots, not a physical Teams call or a change to Windows privacy settings.
-
-The plan's proposal to bind the detected PID directly to per-app capture is not
-used. Browser PIDs can contain unrelated tabs, and process capture settings are
-independently selected by the user. The detector does not yet meter WASAPI
-sessions or distinguish a muted live call from an idle app with an open media
-lease. macOS and Linux have no active-media automation signal here. A detection
-event is not proof a meeting is underway; users should test the Labs action
-against their conferencing apps before relying on it.
+Enabling automation also enables detection. Turning automation off leaves
+ordinary prompts available. Only a successful automatic Start takes ownership
+for the matching end event; manual recordings stay under user control.
 
 ## Feature 3: audio and transcript seeking
 
@@ -94,19 +76,19 @@ The existing `voiceprint.rs` belongs to the microphone user only. New
 `voice_profiles.rs` stores opt-in WeSpeaker post-LDA embeddings for explicitly
 named people, keyed by the existing `people` and `person_speakers` identity.
 Enrollment uses the separate system track and, from each meeting, up to twenty
-non-overlapping 2–15 second turns bearing that person's saved speaker label,
-spread across the meeting. A voice keeps a share per meeting (up to twelve) and
-is the mean of all their turns; it requires at least two successful embeddings. The model runs on a blocking worker; capture
-does no inference. Profiles are saved in local app data, can be listed and
-deleted in Labs, and matching is disabled by default.
+non-overlapping 2–15 second turns with known system provenance and an explicit
+edit assigning the person's name. A voice keeps a share per meeting (up to
+twelve) and is the mean of all its turns; it requires at least two successful
+embeddings. The model runs on a blocking worker; capture does no inference.
+Profiles are saved in local app data, can be listed and deleted in Labs, and
+matching is disabled by default.
 
-On a future Pyannote live session, the remote centroid must clear cosine 0.80
-and exceed the next profile by 0.08 before a name is assigned. For Nemotron
-live sessions, a separate WeSpeaker matcher compares 2–15 second system-audio
-speech turns on the transcription worker and caches a verified name for that
-meeting-local channel. Nemotron still owns diarization; its channel number is
-never treated as identity. Post-call diarization with either engine compares
-at least two clean system-track turns per remote channel against the profiles.
+For Pyannote live sessions, a 2–15 second system turn's embedding must clear
+cosine 0.80 and exceed the next profile by 0.08. For Nemotron, the same matcher
+requires a unique channel with clean activity on that turn. A channel never
+reuses an earlier turn's name. Post-call diarization with either engine requires
+agreement between the aggregate embedding and at least two independent clean
+system-track turns for the channel.
 Post-call transcription alone does not run this matching pass. The microphone
 still labels `You`. The person link is persisted with the transcript when a
 profile name is used. Profiles are a consent-based convenience, not verified
@@ -115,10 +97,11 @@ and the WeSpeaker model. Short, overlapping, or uncertain turns stay unnamed.
 Profile changes take effect next call for live matching and the next post-call
 diarization pass for an existing recording.
 
-Live manual names now create person links when the meeting is saved. For older
-meetings whose transcript has a name but lacks that link, enrollment repairs the
-link using the saved label. Only generic labels prompt the user to name the
-speaker; a named label missing from the saved transcript reports that condition.
+Live manual names create person links when the meeting is saved. A missing link
+can be repaired during enrollment once there are explicit, eligible system
+turns. Older recordings may need retranscription from both retained tracks and
+explicit speaker assignments first. See
+[speaker attribution](SPEAKER_ATTRIBUTION.md) for coverage and limits.
 
 ## Feature 8: Whisper silence guard
 

@@ -1,6 +1,7 @@
 "use client"
 
 import { Spinner } from '@/components/ui/spinner';
+import { Progress } from '@/components/ui/progress';
 import { useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listen, UnlistenFn } from "@tauri-apps/api/event"
@@ -19,6 +20,7 @@ import {
 import { Button } from "./ui/button"
 import { OPTIONAL_MODEL_PREFERENCES_CHANGED } from '@/lib/optional-model-activation';
 import { useOptionalModelDownloads } from '@/contexts/OptionalModelDownloadsContext';
+import { useI18n } from '@/i18n';
 
 interface DownloadProgress {
   file: string;
@@ -55,6 +57,7 @@ function formatMB(bytes: number): string {
  * Fully themed for both light and dark mode using Meetily semantic variables.
  */
 export function DiarizationSettings() {
+  const { t } = useI18n();
   const [status, setStatus] = useState<DiarizationEngineStatus | null>(null);
   const [isPyannoteDownloading, setIsDownloading] = useState(false);
   const { jobs, startDownload } = useOptionalModelDownloads();
@@ -356,21 +359,25 @@ export function DiarizationSettings() {
             {isNemotronDownloading && (
               <div className="mt-4 border-t border-af-border pt-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-af-text">
-                  <span>{nemotronJob.status === 'activating' ? 'Enabling model…' : nemotronJob.detail ?? 'Downloading…'}</span>
+                  <span>{nemotronJob.status === 'activating' ? t('models.enablingModel')
+                    : nemotronJob.verifying ? t('feedback.verifyingDownload') : t('models.downloadingEllipsis')}</span>
                   <span className="tabular-nums">{Math.round(nemotronJob.progress)}%</span>
                 </div>
                 {nemotronJob.file && <p className="mt-1 break-all text-[11px] text-af-text-3">{nemotronJob.file}</p>}
                 {nemotronJob.totalBytes !== undefined && nemotronJob.totalBytes > 0 && nemotronJob.downloadedBytes !== undefined && (
                   <p className="mt-1 text-[11px] text-af-text-3">
-                    Current file: {(nemotronJob.downloadedBytes / 1024 / 1024).toFixed(1)} / {(nemotronJob.totalBytes / 1024 / 1024).toFixed(1)} MiB
+                    {t('models.currentFile', {
+                      downloaded: (nemotronJob.downloadedBytes / 1024 / 1024).toFixed(1),
+                      total: (nemotronJob.totalBytes / 1024 / 1024).toFixed(1),
+                    })}
                   </p>
                 )}
-                <div role="progressbar" aria-label="Nemotron download progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={nemotronJob.progress} className="mt-2 h-1.5 overflow-hidden rounded-full bg-af-hover">
-                  <div className="h-full rounded-full bg-af-accent transition-[width] duration-150" style={{ width: `${nemotronJob.progress}%` }} />
-                </div>
+                <Progress aria-label="Nemotron download progress" value={nemotronJob.progress} className="mt-2" />
               </div>
             )}
-            {nemotronJob.error && <p className="mt-3 break-words text-xs text-af-danger">{nemotronJob.error}</p>}
+            {(nemotronJob.error || nemotronJob.status === 'error') && (
+              <p className="mt-3 break-words text-xs text-af-danger">{nemotronJob.error || t('feedback.downloadFailed')}</p>
+            )}
           </button>
         </div>
       </div>
@@ -480,12 +487,7 @@ export function DiarizationSettings() {
                 : 'Starting download…'}
           </div>
 
-          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-af-accent/10">
-            <div
-              className="h-full bg-af-accent transition-[width] duration-150"
-              style={{ width: `${Math.max(2, progress?.percent ?? 0)}%` }}
-            />
-          </div>
+          <Progress aria-label="Speaker model download" value={progress?.percent ?? 0} className="mt-3 h-2" />
 
           <div className="mt-1.5 flex justify-between text-xs text-af-accent">
             <span>
