@@ -10,7 +10,7 @@ use super::batch::{Batch, BatchEngine, Control};
 use super::capture_source::{CaptureSource, RecordingAudio};
 use super::common::{create_transcript_segment, split_segment_at_silence, write_transcripts_json};
 use super::decoder::decode_checked;
-use super::echo_gate::mute_system_echo;
+use super::echo_gate::{mute_system_echo, EchoGateReport};
 use super::vad::{get_speech_chunks_checked, SpeechSegment};
 use crate::api::TranscriptSegment;
 use crate::database::repositories::vocabulary::VocabularyRepository;
@@ -247,6 +247,35 @@ fn create_source_labeled_segments(
 
 type Segment = (SpeechSegment, Option<CaptureSource>);
 
+/// Mutes the call audio that the retained microphone track picked up
+/// (`echo_gate`), so the post-call pass does not transcribe the other side
+/// twice. A recording without both retained tracks is left as it is.
+fn mute_microphone_echo(
+    tracks: &mut [(RetranscriptionSource, Vec<f32>)],
+    started: impl FnOnce(),
+) -> Option<EchoGateReport> {
+    let track = |wanted| tracks.iter().position(|(source, _)| source.capture_source == Some(wanted));
+    let (mic, system) = (track(CaptureSource::Mic)?, track(CaptureSource::System)?);
+    started();
+    let mut mic_audio = std::mem::take(&mut tracks[mic].1);
+    let report = mute_system_echo(&mut mic_audio, &tracks[system].1);
+    tracks[mic].1 = mic_audio;
+    match report.delay_samples {
+        Some(delay) => log::info!(
+            "Microphone repeats the call audio {:.0} ms later ({} of {} stretches); muted {:.1}s of it",
+            delay as f64 / 16.0,
+            report.copy_chunks,
+            report.checked_chunks,
+            report.muted_samples as f64 / 16_000.0
+        ),
+        None => log::info!(
+            "No call audio found in the microphone track ({} of {} stretches); nothing muted",
+            report.copy_chunks, report.checked_chunks
+        ),
+    }
+    Some(report)
+}
+
 struct Prepared {
     segments: Vec<Segment>,
     duration_seconds: f64,
@@ -285,27 +314,10 @@ fn prepare(
         drop(decoded);
         tracks.push((source, audio));
     }
-    let track = |wanted| tracks.iter().position(|(source, _)| source.capture_source == Some(wanted));
-    if let (Some(mic), Some(system)) = (track(CaptureSource::Mic), track(CaptureSource::System)) {
-        check()?;
-        QUEUE.progress(&id, 13, "Removing call audio from the microphone…");
-        let mut mic_audio = std::mem::take(&mut tracks[mic].1);
-        let report = mute_system_echo(&mut mic_audio, &tracks[system].1);
-        tracks[mic].1 = mic_audio;
-        match report.delay_samples {
-            Some(delay) => log::info!(
-                "Microphone repeats the call audio {:.0} ms later ({} of {} stretches); muted {:.1}s of it",
-                delay as f64 / 16.0,
-                report.copy_chunks,
-                report.checked_chunks,
-                report.muted_samples as f64 / 16_000.0
-            ),
-            None => log::info!(
-                "No call audio found in the microphone track ({} of {} stretches); nothing muted",
-                report.copy_chunks, report.checked_chunks
-            ),
-        }
-    }
+    check()?;
+    mute_microphone_echo(&mut tracks, || {
+        QUEUE.progress(&id, 13, "Removing call audio from the microphone…")
+    });
     let mut segments = Vec::new();
     for (index, (source, audio)) in tracks.into_iter().enumerate() {
         check()?;

@@ -606,6 +606,31 @@ fn retained_tracks_are_transcribed_separately() {
 }
 
 #[test]
+fn the_retained_microphone_track_loses_the_call_audio_it_picked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("audio.mp4"), b"mixed").unwrap();
+    std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
+    std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
+    let (mic, system) = crate::audio::echo_gate::tests::meeting();
+    let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
+    let mut tracks: Vec<_> = sources.into_iter().zip([mic.clone(), system.clone()]).collect();
+    let mut started = false;
+    let report = mute_microphone_echo(&mut tracks, || started = true).expect("both tracks were retained");
+    assert!(started);
+    assert!(report.delay_samples.is_some());
+    assert!(report.muted_samples > 0);
+    assert_ne!(tracks[0].1, mic);
+    assert_eq!(tracks[1].1, system);
+
+    // A mixed recording has no microphone track to clean.
+    std::fs::remove_file(dir.path().join("system.mp4")).unwrap();
+    let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
+    let mut tracks: Vec<_> = sources.into_iter().zip([mic.clone()]).collect();
+    assert!(mute_microphone_echo(&mut tracks, || panic!("no gate without both tracks")).is_none());
+    assert_eq!(tracks[0].1, mic);
+}
+
+#[test]
 fn old_recordings_fall_back_to_mixed_audio() {
     let dir = tempfile::tempdir().unwrap();
     let fallback = dir.path().join("audio.mp4");
