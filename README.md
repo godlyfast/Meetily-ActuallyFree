@@ -6,7 +6,7 @@
 
 ## This fork
 
-This fork makes the Linux app faster on computers with an NVIDIA GPU. It follows [TylerBuza/Meetily-ActuallyFree](https://github.com/TylerBuza/Meetily-ActuallyFree), merged up to **v0.2.25**, on its default branch `linux-perf`; `main` mirrors upstream. It publishes no downloads. The table under **Download** links upstream's builds; build this fork yourself with the CUDA script below. Everything from **Download** on is upstream's README.
+This fork makes the Linux app faster on computers with an NVIDIA GPU. It follows [TylerBuza/Meetily-ActuallyFree](https://github.com/TylerBuza/Meetily-ActuallyFree), merged up to **v0.2.26**, on its default branch `linux-perf`; `main` mirrors upstream. It publishes no downloads. The table under **Download** links upstream's builds; build this fork yourself with the CUDA script below. Everything from **Download** on is upstream's README.
 
 ### What changes
 
