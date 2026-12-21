@@ -56,7 +56,8 @@ test('picker and gain keep the preview monitor, raw names and keyboard actions a
   const menu = root.findAllByType(content)[1]
   const fields = root.findAllByProps({ role: 'radio' })
   const slider = root.findByProps({ role: 'slider' })
-  expect(fields.map(field => field.props['aria-checked'])).toEqual([true, false])
+  // The fork lists System default first.
+  expect(fields.map(field => field.props['aria-checked'])).toEqual([false, true, false])
   expect(menu.props['aria-label']).toBe('Microphone devices')
   expect(slider.props['aria-valuetext']).toBe('1.2×')
   act(() => listeners.get('audio-levels')!({ payload: { levels: [{ device_name: device, rms_level: 0.03 }] } }))
@@ -90,7 +91,7 @@ test('picker and gain keep the preview monitor, raw names and keyboard actions a
   act(() => slider.props.onKeyDown({ key: 'ArrowUp', preventDefault: () => {} }))
   expect(gainLive.mock.calls).toEqual([[1.3]])
   expect(gainCommit.mock.calls).toEqual([[1.3]])
-  act(() => fields[1].props.onClick())
+  act(() => fields[2].props.onClick())
   expect(select.mock.calls).toEqual([['第二个 (input)']])
   expect(root.findAllByType(content)).toHaveLength(1)
 })

@@ -4,7 +4,10 @@ import { expect, mock, test } from 'bun:test';
 import type { MeetingAudioControls, PlaybackClock } from '@/hooks/useMeetingAudio';
 
 mock.module('@tauri-apps/api/core', () => ({ convertFileSrc: (path: string) => path }));
-mock.module('@/lib/workspace-api', () => ({ getMeetingAudio: async (id: string) => ({ path: id }) }));
+mock.module('@/lib/workspace-api', () => ({
+  getMeetingAudio: async (id: string) => ({ path: id }),
+  readMeetingAudio: async () => new Uint8Array(),
+}));
 const { useMeetingAudio } = await import('@/hooks/useMeetingAudio');
 
 test('playback ticks update the playhead without rendering the meeting page or reviving stale audio', async () => {
