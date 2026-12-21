@@ -310,7 +310,7 @@ export function AudioTestStep() {
       window.location.reload();
     } catch (e) {
       console.error('Failed to complete onboarding:', e);
-      setError(`Could not save setup: ${String(e)}`);
+      setError({ key: 'onboarding.errorSaveSetupFailed', values: { message: String(e) } });
       finishing.current = false;
       setIsFinishing(false);
     }
@@ -463,7 +463,7 @@ function DeviceSelect({
           <SelectItem value={`default (${linuxRole.toLowerCase()})`}>{t('recording.systemDefault')}</SelectItem>
         )}
         {value === UNAVAILABLE_DEVICE_VALUE && (
-          <SelectItem value={UNAVAILABLE_DEVICE_VALUE} disabled>Saved device unavailable</SelectItem>
+          <SelectItem value={UNAVAILABLE_DEVICE_VALUE} disabled>{t('onboarding.savedDeviceUnavailable')}</SelectItem>
         )}
         {devices.map((device) => (
           <SelectItem key={device.name} value={linuxRole ? toDeviceOptionValue(device) : device.name}>

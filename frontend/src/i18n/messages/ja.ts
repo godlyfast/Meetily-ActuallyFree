@@ -81,6 +81,8 @@ const onboarding: Messages['onboarding'] = {
   errorCouldNotStartLevelMeters: 'メーターを起動できませんでした',
   errorNoAudioDevicesDetected: '音声デバイスが見つかりません。マイクを接続し、システムのプライバシー設定を確認してください。',
   errorListAudioDevicesFailed: '音声デバイスの一覧を取得できませんでした',
+  errorSaveSetupFailed: '設定を保存できませんでした：{message}',
+  savedDeviceUnavailable: '保存したデバイスは使用できません',
 
   setupOverviewTitle: '初期設定の概要',
   setupOverviewDescription: 'Meetily を利用するには、文字起こしと要約用の AI モデルをダウンロードする必要があります。',

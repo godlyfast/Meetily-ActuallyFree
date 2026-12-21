@@ -97,6 +97,8 @@ const onboarding = {
   errorNoAudioDevicesDetected:
     'No audio devices detected. Plug in a microphone and check system privacy settings.',
   errorListAudioDevicesFailed: 'Failed to list audio devices',
+  errorSaveSetupFailed: 'Could not save setup: {message}',
+  savedDeviceUnavailable: 'Saved device unavailable',
 
   // Setup overview step
   setupOverviewTitle: 'Setup Overview',

@@ -90,6 +90,8 @@ const onboarding: Messages['onboarding'] = {
   errorCouldNotStartLevelMeters: '无法启动电平检测',
   errorNoAudioDevicesDetected: '未检测到音频设备。请插入麦克风并检查系统隐私设置。',
   errorListAudioDevicesFailed: '无法列出音频设备',
+  errorSaveSetupFailed: '无法保存设置：{message}',
+  savedDeviceUnavailable: '已保存的设备不可用',
 
   // 初始设置概览步骤
   setupOverviewTitle: '初始设置概览',
