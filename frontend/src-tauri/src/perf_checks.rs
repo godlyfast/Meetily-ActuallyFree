@@ -298,7 +298,7 @@ fn transcribe_post_call(
     let mut transcripts = Vec::new();
     for found in post_call_speech(samples, track) {
         let pieces = if found.samples.len() > 25 * 16_000 {
-            crate::audio::common::split_segment_at_silence(&found, 25 * 16_000)
+            crate::audio::common::split_segment_at_silence(&found, 25 * 16_000, || Ok(())).expect("split")
         } else {
             vec![found]
         };
